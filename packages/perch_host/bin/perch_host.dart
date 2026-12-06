@@ -16,6 +16,7 @@ import 'dart:convert';
 import 'dart:io';
 
 import 'package:args/args.dart';
+import 'package:perch_host/src/attachments.dart';
 import 'package:perch_host/src/autostart.dart';
 import 'package:perch_host/src/board_page.dart';
 import 'package:perch_host/src/claude_session.dart';
@@ -30,11 +31,13 @@ import 'package:perch_host/src/host_board_relay.dart';
 import 'package:perch_host/src/hooks.dart';
 import 'package:perch_host/src/host_accounts.dart';
 import 'package:perch_host/src/host_notice.dart';
+import 'package:perch_host/src/host_switch.dart';
 import 'package:perch_host/src/host_state.dart';
 import 'package:perch_host/src/inbox.dart';
 import 'package:perch_host/src/input_idle.dart';
 import 'package:perch_host/src/push_notifier.dart';
 import 'package:perch_host/src/relay_client.dart';
+import 'package:perch_host/src/old_host_window.dart';
 import 'package:perch_host/src/release_setup.dart';
 import 'package:perch_host/src/mac_helper.dart';
 import 'package:perch_host/src/release_notes.dart';
@@ -44,6 +47,7 @@ import 'package:perch_host/src/session_manager.dart';
 import 'package:perch_host/src/setup_token.dart';
 import 'package:perch_host/src/state_dir.dart';
 import 'package:perch_host/src/task_board.dart';
+import 'package:perch_host/src/terminal_window.dart' show removeLeftoverSecretFiles;
 import 'package:perch_host/src/token_vault.dart';
 import 'package:perch_host/src/transcript.dart' show claudeConfigDir;
 import 'package:perch_host/src/version_store.dart';
@@ -225,7 +229,8 @@ Future<void> main(List<String> argv) async {
           ..addCommand('update', ArgParser()..addOption('dart', help: 'The dart that compiles the host (default: the one recorded)'))
           ..addCommand('disable', ArgParser()..addFlag('dry-run', negatable: false))
           ..addCommand('status'))
-    ..addFlag('help', abbr: 'h', negatable: false);
+    ..addFlag('help', abbr: 'h', negatable: false)
+    ..addFlag('version', negatable: false, help: 'Print the host version');
   const usage = 'Usage: perch_host serve [--port 8787] [--bind 0.0.0.0] [--name <machine name>] [--log-hooks]\n'
       '       perch_host pair [--port <port>] [--name <machine name>]\n'
       '       perch_host forget-devices [--port <port>]\n'
@@ -245,6 +250,11 @@ Future<void> main(List<String> argv) async {
     stderr.writeln(e.message);
     stderr.writeln(usage);
     exit(64);
+  }
+  // A host switching to a new build checks that it runs with this.
+  if (args['version'] == true) {
+    stdout.writeln(hostVersion);
+    exit(0);
   }
   final cmd = args.command;
   if (cmd == null || args['help'] == true) {
@@ -394,10 +404,13 @@ Future<void> main(List<String> argv) async {
       version: hostVersion,
       defaultPort: port,
       listening: portListening,
+      status: runningHostStatus,
       control: (p, a) async {
         final r = await control(p, a);
         return r != null && r.startsWith('OK') ? r : null;
       },
+      // An older Mac host leaves its window behind when it switches: the new one closes it.
+      beforeSwitch: Platform.isMacOS ? (p) => recordOldHostWindow(dir, p) : null,
     ).run();
     for (final l in r.lines) {
       stdout.writeln(l);
@@ -677,10 +690,17 @@ Future<void> main(List<String> argv) async {
   // Again every 30 minutes: an update changes the status.
   compatibility.watchVersion(() => claudeVersion(launcher));
   // Perch's own key presses count as keyboard input on macOS: the notifier must know them.
-  final perchKeys = PerchKeyLog();
+  // On macOS the idle time is sampled when Perch begins pressing keys (its keys hide the
+  // owner's earlier input); keys typed into a Windows console do not count as input.
+  final idleReader = inputIdleReader();
+  final perchKeys = PerchKeyLog(sampler: Platform.isMacOS ? idleReader : null);
   final console = KeyLoggingConsole(defaultTerminalConsole(), perchKeys);
-  // Accounts: names in host.json, tokens in protected storage (DPAPI / Keychain).
-  final accounts = HostAccounts(vault: defaultTokenVault(stateDirectory()), store: state, launcher: launcher);
+  // Accounts: names in host.json, tokens in protected storage (DPAPI / Keychain). Token
+  // files and setup-token logs a failed step of an earlier run left behind go first.
+  removeLeftoverSecretFiles('${stateDirectory()}${Platform.pathSeparator}run');
+  final accounts = HostAccounts(
+      vault: defaultTokenVault(stateDirectory(), log: (l) => stdout.writeln('${_now()}  $l')),
+      store: state, launcher: launcher);
   final signIns = AccountSignIns(
       accounts: accounts,
       console: defaultSetupTokenConsoles(launcher, stateDirectory()),
@@ -709,9 +729,13 @@ Future<void> main(List<String> argv) async {
       source: manager,
       state: state,
       machineName: name,
-      inputIdle: inputIdleReader(),
+      inputIdle: idleReader,
       perchKeys: perchKeys,
       log: (line) => stdout.writeln('${_now()}  $line'));
+  // A session moved to another account under a new id: phones keep it muted.
+  manager.onSessionMoved = notifier.sessionMoved;
+  // Claude Code changed in a way Perch may not read: the phones hear it once per version.
+  notifier.watchCompatibility(compatibility);
   // The relay owner's machines hear when the shared pool passes 80% (friends' hosts ask too,
   // but the relay says they are not exempt and nothing is sent).
   RelayPoolWatch(
@@ -757,6 +781,18 @@ Future<void> main(List<String> argv) async {
       CommandState.outdated => 'The Perch plugin in Claude Code\'s skills folder is from an older Perch: run perch_host commands install',
     },
   ];
+  final autostartPlatform = Platform.isWindows
+      ? AutostartPlatform.windows
+      : Platform.isMacOS
+          ? AutostartPlatform.macos
+          : null;
+  final hostSwitch = autostartPlatform == null ||
+          !isReleaseBuild(Platform.resolvedExecutable, stateDirectory()) ||
+          HostSwitch.launcherOf(Platform.environment) == null
+      ? null
+      : HostSwitch(
+          autostart: Autostart(platform: autostartPlatform, stateDir: stateDirectory()),
+          runningExe: Platform.resolvedExecutable);
   late final PerchServer server;
   server = PerchServer(
       notifier: notifier,
@@ -768,6 +804,7 @@ Future<void> main(List<String> argv) async {
       bindAddress: bind,
       port: port,
       lanAddresses: [for (final a in addresses) '$a:$port'],
+      attachments: AttachmentStore(log: (l) => stdout.writeln('${_now()}  $l')),
       onReload: () {
         noticeLines
           ..clear()
@@ -783,20 +820,23 @@ Future<void> main(List<String> argv) async {
       },
       selfTester: selfTester,
       accessibility: Platform.isMacOS ? () => MacHelper(binDir: '${stateDirectory()}/bin').trusted() : null,
-      // Only a release build the plugin installed restarts into a newer one by itself.
-      onSwitch: !isReleaseBuild(Platform.resolvedExecutable, stateDirectory()) ? null : () async {
-        // `perch_host setup` turned autostart to a newer build: start it and leave.
-        final platform = Platform.isWindows ? AutostartPlatform.windows : AutostartPlatform.macos;
-        if (!Platform.isWindows && !Platform.isMacOS) return;
-        final autostart = Autostart(platform: platform, stateDir: stateDirectory());
-        final next = autostart.load()?.setup;
-        if (next?.exe == null || next!.exe!.toLowerCase() == Platform.resolvedExecutable.toLowerCase()) return;
-        stdout.writeln('${_now()}  Restarting into Perch ${next.release ?? 'the new build'} (nothing is in flight).');
+      // Only a release build the plugin installed, run by autostart's launcher, restarts into
+      // a newer one by itself (the launcher runs the new build in the same window).
+      onSwitch: hostSwitch == null ? null : () async {
+        // `perch_host setup` turned autostart to a newer build: check it can run, then hand
+        // over to the launcher. Anything amiss: keep serving (the switch happens at the next
+        // log on).
+        final why = await hostSwitch.check();
+        if (why != null) {
+          stdout.writeln('${_now()}  Not switching to the new build: $why.');
+          return;
+        }
+        final next = hostSwitch.autostart.load()?.setup;
+        stdout.writeln('${_now()}  Restarting into Perch ${next?.release ?? 'the new build'} (nothing is in flight).');
         await server.close();
         await board.dispose();
         await manager.dispose();
-        await autostart.startNow();
-        exit(0);
+        exit(autostartSwitchExitCode);
       },
       signIns: signIns,
       board: board,
@@ -812,6 +852,9 @@ Future<void> main(List<String> argv) async {
   final relay = RelayClient(state: state, onDevice: server.attach);
   server.relay = relay;
   relay.statusChanges.listen((s) {
+    // Connected (at start, to a new relay, again after a drop): the relay gets the token hash
+    // of every device whose app uses its own token.
+    if (s == 'connected') unawaited(server.relayTokens.registerAll());
     if (s == 'connected' || s.startsWith('retrying') || s.startsWith('daily limit')) {
       stdout.writeln('${_now()}  Relay ${state.relayUrl}: $s');
     }
@@ -832,9 +875,27 @@ Future<void> main(List<String> argv) async {
   }
   // The Perch plugin's hooks and /perch menu find this host through the port file.
   writePortFile(stateDirectory(), bound);
+  // Started by autostart's current launcher: the launchers earlier enables kept (one may
+  // have been running the host before) can go, except the one this window switched from.
+  if (autostartPlatform != null) {
+    final gone = Autostart(platform: autostartPlatform, stateDir: stateDirectory()).deleteStaleLaunchers(
+        running: HostSwitch.launcherOf(Platform.environment),
+        keep: Platform.environment[fallbackLauncherVariable]);
+    if (gone.isNotEmpty) stdout.writeln('${_now()}  Removed ${gone.length} old autostart launcher(s).');
+  }
+  // macOS, started by a launcher: the window an older host left when it switched through
+  // the old kickstart route ("[Process completed]"), recorded by the setup step.
+  if (autostartPlatform == AutostartPlatform.macos && HostSwitch.launcherOf(Platform.environment) != null) {
+    final title = Autostart(platform: autostartPlatform!, stateDir: stateDirectory()).load()?.setup.title ?? '';
+    unawaited(closeOldHostWindow(stateDir: stateDirectory(), title: title, ownPid: pid).then((line) {
+      if (line != null) stdout.writeln('${_now()}  $line');
+    }));
+  }
   // Off unless the owner turned it on (perch_host selftest on, or the app).
   selfTester.start();
   boardRelay.start();
+  // Partial attachments a stopped or crashed host left in known session folders.
+  unawaited(server.sweepAttachmentPartials());
 
   Future<void> shutdown() async {
     stdout.writeln('Stopping Perch host. Sessions it started are stopped; their conversations stay resumable with claude --resume.');

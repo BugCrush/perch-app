@@ -67,9 +67,11 @@ void main() {
       tmp = Directory.systemTemp.createTempSync('perch_dr_');
       final project = Directory('${tmp.path}${sep}config${sep}projects${sep}D--projects-example')
         ..createSync(recursive: true);
+      // Claude Code writes its version on every line: the session's own version is known.
       transcript = File('${project.path}$sep$sid.jsonl')
         ..writeAsStringSync('${jsonEncode({
           'type': 'user',
+          'version': '2.1.323',
           'message': {'role': 'user', 'content': 'Do the thing.'}
         })}\n');
       external = FakeExternalSessions();
@@ -191,6 +193,40 @@ void main() {
       expect(compat.current.evidence, contains('tool_input'));
     });
 
+    test('a_hook_without_its_fields_for_a_session_this_host_does_not_know_is_not_drift', () async {
+      // Synthetic or foreign payloads (a test script, another tool on the same port).
+      await manager.handleHook({'session_id': 'aaaaaaaa-0000-4000-8000-000000000001', 'hook_event_name': 'PreToolUse', 'tool_name': 'Bash'});
+      await manager.handleHook({'hook_event_name': 'PermissionRequest'});
+      await manager.handleHook({'session_id': sid});
+      expect(compat.current.status, CompatibilityStatus.ok);
+      expect(compat.store.drifted, isEmpty);
+    });
+
+    test('hook_drift_shows_but_is_not_stored', () async {
+      waiting();
+      await manager.list();
+      await manager.handleHook({'session_id': sid, 'hook_event_name': 'PreToolUse', 'tool_name': 'AskUserQuestion'});
+      expect(compat.current.status, CompatibilityStatus.drifted);
+      expect(compat.store.drifted, isEmpty);
+    });
+
+    test('drift_is_filed_under_the_version_the_session_runs', () async {
+      // The transcript says the session runs 2.1.341; the host still has 2.1.323 as installed.
+      transcript.writeAsStringSync('${jsonEncode({
+        'type': 'user',
+        'version': '2.1.341',
+        'message': {'role': 'user', 'content': 'Do the thing.'}
+      })}\n');
+      waiting();
+      console.currentScreen = unknownDialog;
+      await poll();
+      expect(compat.store.drifted, {'2.1.341'});
+      expect(compat.current.status, CompatibilityStatus.ok);
+      compat.setVersion('2.1.341'); // read again: the drift is there
+      expect(compat.current.status, CompatibilityStatus.drifted);
+      expect(compat.current.evidence, contains('Claude Code: 2.1.341'));
+    });
+
     test('an_unknown_hook_event_is_not_drift', () async {
       await manager.handleHook({'session_id': sid, 'hook_event_name': 'SomethingNew'});
       expect(compat.current.status, CompatibilityStatus.ok);
@@ -212,7 +248,10 @@ void main() {
     test('a_stream_request_without_its_fields_is_drift', () async {
       console.supported = false;
       final s = await manager.start(cwd: tmp.path, prompt: 'malformed');
-      await waitUntil(() => compat.current.status == CompatibilityStatus.drifted, timeout: const Duration(seconds: 30));
+      // Filed under the version the session's own process reports (the fake says 2.1.322).
+      await waitUntil(() => compat.driftedOn('2.1.322'), timeout: const Duration(seconds: 30));
+      compat.setVersion('2.1.322');
+      expect(compat.current.status, CompatibilityStatus.drifted);
       expect(compat.current.reason, contains('request'));
       await manager.stop(s.id);
     });

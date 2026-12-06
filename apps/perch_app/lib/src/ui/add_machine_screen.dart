@@ -53,6 +53,10 @@ class _AddMachineScreenState extends ConsumerState<AddMachineScreen> {
   String? _error;
   bool _done = false;
 
+  /// A link whose "pair again" was declined: the camera, which sees it many times a
+  /// second, does not ask again.
+  String? _declined;
+
   @override
   void initState() {
     super.initState();
@@ -72,7 +76,7 @@ class _AddMachineScreenState extends ConsumerState<AddMachineScreen> {
   }
 
   Future<void> _use(String text, {bool fromCamera = false}) async {
-    if (_done) return;
+    if (_done || (fromCamera && text == _declined)) return;
     final link = PairingLink.parse(text);
     if (link == null) {
       // The camera sees other codes too: only a pasted link earns an error.
@@ -80,6 +84,20 @@ class _AddMachineScreenState extends ConsumerState<AddMachineScreen> {
       return;
     }
     _done = true;
+    // A link for a machine this phone has saved (not the one being paired again here)
+    // replaces its pairing: asked first, a camera link most of all.
+    final saved = ref.read(machinesProvider).where((x) => x.id == link.machineId).firstOrNull;
+    if (saved != null && widget.replacing != saved.id) {
+      final ok = await confirmSheet(context,
+          title: 'Pair with ${saved.displayName} again?',
+          body: 'This phone is already paired with ${saved.displayName}. Pairing again replaces that pairing.',
+          yes: 'Pair again');
+      if (!ok || !mounted) {
+        _done = false;
+        _declined = text;
+        return;
+      }
+    }
     final m = await ref.read(machinesProvider.notifier).pair(link, replacing: widget.replacing);
     if (!mounted) return;
     await ref.read(pushServiceProvider).afterPairing(context, m);

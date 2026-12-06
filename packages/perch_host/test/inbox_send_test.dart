@@ -3,6 +3,7 @@
 import 'dart:convert';
 import 'dart:io';
 
+import 'package:perch_host/src/console_typer.dart';
 import 'package:perch_host/src/inbox.dart';
 import 'package:perch_host/src/session_manager.dart';
 import 'package:perch_protocol/perch_protocol.dart';
@@ -83,12 +84,32 @@ void main() {
     expect(writes, isEmpty);
   });
 
-  test('typing that fails in a known terminal still raises cannotType (no inbox fallback)', () async {
+  test('typing that reached nothing in a known terminal goes through the inbox instead (no take-over)', () async {
     typer
       ..operable = true
       ..result = false;
     await manager.list();
+    await manager.send(sid, 'x');
+    expect(writes.single, ('/tmp/cc-socks/5555.sock', inboxLine('x')));
+    expect(external.kills, isEmpty);
+  });
+
+  test('typing that reached nothing and no inbox raises cannotType', () async {
+    typer
+      ..operable = true
+      ..result = false;
+    File('$config${sep}sessions${sep}5555.json').deleteSync();
+    await manager.list();
     await expectLater(manager.send(sid, 'x'), throwsA(isA<CannotType>()));
+    expect(writes, isEmpty);
+  });
+
+  test('a message partly typed never goes through the inbox too', () async {
+    typer
+      ..operable = true
+      ..outcome = TypeOutcome.partial;
+    await manager.list();
+    await expectLater(manager.send(sid, 'x'), throwsA(isA<TypedNotSent>()));
     expect(writes, isEmpty);
   });
 

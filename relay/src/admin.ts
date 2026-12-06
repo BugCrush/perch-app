@@ -85,12 +85,21 @@ export class RelayAdmin extends DurableObject<AdminEnv> {
   // ---------------------------------------------------------------- RPC from machines
 
   /** A machine registering for the first time with [code]. A machine already on the invite
-   * (it registered again after `forget-devices` kept its id? never; ids rotate) is fine. */
-  async register(machineId: string, code: string | null): Promise<Registration> {
+   * is fine. [replaces]: the machine id this host had before `forget-devices` (proven by
+   * its machine object), whose place on the invite the new id takes. */
+  async register(machineId: string, code: string | null, replaces: string | null = null): Promise<Registration> {
     if (!code) return { ok: false, error: "inviteRequired" };
     const inv = await this.byCode(code);
     if (!inv) return { ok: false, error: "inviteInvalid" };
     if (inv.revoked) return { ok: false, error: "inviteRevoked" };
+    // A host that ran forget-devices (a new machine id) and proved it held [replaces] (the
+    // machine object checked its old host token): the new id takes the old one's place.
+    if (replaces && replaces !== machineId && inv.used.includes(replaces) && (await this.ctx.storage.get<string>(`machine:${replaces}`)) === inv.id) {
+      inv.used = inv.used.filter((m) => m !== replaces);
+      if (!inv.used.includes(machineId)) inv.used.push(machineId);
+      await this.ctx.storage.put(`invite:${inv.id}`, inv);
+      await this.ctx.storage.delete(`machine:${replaces}`);
+    }
     if (!inv.used.includes(machineId)) {
       if (!inv.owner && inv.used.length >= inv.machines) return { ok: false, error: "inviteFull" };
       inv.used.push(machineId);

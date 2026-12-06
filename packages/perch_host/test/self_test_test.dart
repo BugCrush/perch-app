@@ -434,6 +434,23 @@ void main() {
       expect(VersionStore.load(stateDir).verified, contains('2.1.340'));
     });
 
+    test('records_its_result_under_the_version_read_when_it_starts', () async {
+      // The stored version is stale: Claude Code updated itself since the last read.
+      var installed = '2.1.340';
+      final watch = tracker.watchVersion(() async => installed, every: const Duration(hours: 1));
+      await Future<void>.delayed(const Duration(milliseconds: 10));
+      installed = '2.1.341';
+      final c = fake(phase: 'trust');
+      final t = ticking();
+      final r = await tester(c).run();
+      t.cancel();
+      watch.cancel();
+      expect(r.passed, isTrue);
+      expect(tracker.store.selfTests.keys, ['2.1.341']);
+      expect(tracker.store.verified, contains('2.1.341'));
+      expect(tracker.store.verified, isNot(contains('2.1.340')));
+    });
+
     test('removes_the_plan_file_claude_code_wrote_for_it_and_no_other', () async {
       final plans = '$configDir${sep}plans';
       final other = File('$plans${sep}owners-plan.md')
@@ -491,6 +508,20 @@ void main() {
       expect(r.passed, isTrue, reason: r.evidence);
       expect(r.evidence, contains('a question step read from the screen: Submit answers'));
       expect(c.ticks, {1, 3});
+    });
+
+    test('a_folder_that_cannot_be_emptied_still_ends_the_run', () async {
+      if (Platform.isWindows) return markTestSkipped('chmod');
+      // Its folder cannot be read (listing it throws): the run fails, and says so, rather
+      // than staying "running" for good.
+      final dir = Directory('$stateDir$sep$selfTestFolderName')..createSync(recursive: true);
+      await Process.run('chmod', ['000', dir.path]);
+      addTearDown(() => Process.run('chmod', ['755', dir.path]));
+      final t = ticking();
+      final r = await tester(fake()).run().timeout(const Duration(seconds: 10));
+      t.cancel();
+      expect(r.passed, isFalse);
+      expect(tracker.current.status, CompatibilityStatus.drifted, reason: 'the run finished');
     });
 
     test('claude_code_not_starting_fails_without_killing_anything', () async {

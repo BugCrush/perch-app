@@ -11,6 +11,7 @@
 // are skipped without being decoded. Runs in its own isolate (see SessionManager).
 import 'dart:convert';
 import 'dart:io';
+import 'dart:math';
 import 'dart:typed_data';
 
 import 'package:perch_protocol/perch_protocol.dart';
@@ -72,6 +73,11 @@ class _Entry {
   String? first;
   bool skip;
 
+  /// How many of the transcript's first bytes [headHash] covers (0: not known yet), and
+  /// their hash: when they change, the transcript was written anew.
+  int headLen;
+  int headHash;
+
   /// [fromUser 0/1, atMs, text].
   final List<List<Object>> msgs;
   _Entry({
@@ -84,6 +90,8 @@ class _Entry {
     this.ai,
     this.first,
     this.skip = false,
+    this.headLen = 0,
+    this.headHash = 0,
     List<List<Object>>? msgs,
   }) : msgs = msgs ?? [];
 
@@ -98,6 +106,8 @@ class _Entry {
         'ai': ?ai,
         'first': ?first,
         if (skip) 'skip': true,
+        if (headLen > 0) 'headLen': headLen,
+        if (headLen > 0) 'headHash': headHash,
         'msgs': msgs,
       };
 
@@ -114,6 +124,8 @@ class _Entry {
         ai: j['ai'] as String?,
         first: j['first'] as String?,
         skip: j['skip'] == true,
+        headLen: j['headLen'] is num ? (j['headLen'] as num).toInt() : 0,
+        headHash: j['headHash'] is num ? (j['headHash'] as num).toInt() : 0,
         msgs: [
           for (final m in (j['msgs'] as List))
             if (m is List && m.length == 3) [(m[0] as num).toInt(), (m[1] as num).toInt(), '${m[2]}']
@@ -127,32 +139,49 @@ class _Entry {
   String get name => custom ?? ai ?? _short(first ?? '', 60);
 }
 
-/// The newest copy of every conversation under [configDir], newest first.
-List<(String id, File file, DateTime modified)> _transcripts(String configDir) {
+/// The newest copy of every conversation under [configDir], newest first; [complete] is
+/// false when a folder could not be listed (then entries missing from the list may still
+/// exist, and the index must not be pruned).
+({List<(String id, File file, DateTime modified)> all, bool complete}) _transcripts(String configDir) {
   final sep = Platform.pathSeparator;
   final projects = Directory('$configDir${sep}projects');
   final newest = <String, (File, DateTime)>{};
-  if (!projects.existsSync()) return const [];
+  if (!projects.existsSync()) return (all: const [], complete: true);
+  var complete = true;
+  List<FileSystemEntity> folders;
   try {
-    for (final d in projects.listSync(followLinks: false)) {
-      if (d is! Directory) continue;
-      for (final f in d.listSync(followLinks: false)) {
-        if (f is! File || !f.path.endsWith('.jsonl')) continue;
-        final name = f.uri.pathSegments.last;
-        final id = name.substring(0, name.length - '.jsonl'.length);
-        if (!isClaudeSessionId(id)) continue;
-        DateTime at;
-        try {
-          at = f.lastModifiedSync();
-        } catch (_) {
-          continue;
-        }
-        final seen = newest[id];
-        if (seen == null || at.isAfter(seen.$2)) newest[id] = (f, at);
-      }
+    folders = projects.listSync(followLinks: false);
+  } catch (_) {
+    return (all: const [], complete: false);
+  }
+  for (final d in folders) {
+    if (d is! Directory) continue;
+    List<FileSystemEntity> files;
+    try {
+      files = d.listSync(followLinks: false);
+    } catch (_) {
+      complete = false;
+      continue;
     }
-  } catch (_) {}
-  return [for (final e in newest.entries) (e.key, e.value.$1, e.value.$2)]..sort((a, b) => b.$3.compareTo(a.$3));
+    for (final f in files) {
+      if (f is! File || !f.path.endsWith('.jsonl')) continue;
+      final name = f.uri.pathSegments.last;
+      final id = name.substring(0, name.length - '.jsonl'.length);
+      if (!isClaudeSessionId(id)) continue;
+      DateTime at;
+      try {
+        at = f.lastModifiedSync();
+      } catch (_) {
+        continue;
+      }
+      final seen = newest[id];
+      if (seen == null || at.isAfter(seen.$2)) newest[id] = (f, at);
+    }
+  }
+  return (
+    all: [for (final e in newest.entries) (e.key, e.value.$1, e.value.$2)]..sort((a, b) => b.$3.compareTo(a.$3)),
+    complete: complete,
+  );
 }
 
 File _indexFile(String indexDir, String id) => File('$indexDir${Platform.pathSeparator}$id.json');
@@ -167,13 +196,49 @@ _Entry? _loadEntry(String indexDir, String id) {
   }
 }
 
+final _random = Random();
+
+/// Written to a temporary file of its own (two writers never share one), then renamed over
+/// the entry.
 void _saveEntry(String indexDir, String id, _Entry e) {
+  File? tmp;
   try {
     Directory(indexDir).createSync(recursive: true);
     final f = _indexFile(indexDir, id);
-    final tmp = File('${f.path}.tmp')..writeAsStringSync(jsonEncode(e.toJson()));
+    final unique = '${DateTime.now().microsecondsSinceEpoch}-${_random.nextInt(1 << 32).toRadixString(16)}';
+    tmp = File('${f.path}.$unique.tmp')..writeAsStringSync(jsonEncode(e.toJson()));
     tmp.renameSync(f.path);
-  } catch (_) {}
+  } catch (_) {
+    try {
+      tmp?.deleteSync();
+    } catch (_) {}
+  }
+}
+
+const _headSize = 1024;
+
+/// FNV-1a over [bytes].
+int _hash(List<int> bytes) {
+  var h = 0x811c9dc5;
+  for (final b in bytes) {
+    h = ((h ^ b) * 0x01000193) & 0xffffffff;
+  }
+  return h;
+}
+
+/// The first bytes of [f] (up to [_headSize]), or null.
+Uint8List? _head(File f) {
+  RandomAccessFile? raf;
+  try {
+    raf = f.openSync();
+    return raf.readSync(_headSize);
+  } catch (_) {
+    return null;
+  } finally {
+    try {
+      raf?.closeSync();
+    } catch (_) {}
+  }
 }
 
 /// Brings [prev] up to date with transcript [f]: reads only what was appended since (or the
@@ -188,7 +253,16 @@ _Entry? _update(File f, DateTime modified, _Entry? prev) {
   final at = modified.millisecondsSinceEpoch;
   var e = prev;
   if (e != null && e.path == f.path && e.size == size && e.modifiedMs == at) return e;
-  if (e == null || e.path != f.path || size < e.offset) e = _Entry(path: f.path);
+  final head = _head(f);
+  if (head == null) return null;
+  // Written anew: its first bytes changed (it may already be longer than what was read).
+  final replaced = e != null &&
+      e.headLen > 0 &&
+      (head.length < e.headLen || _hash(Uint8List.sublistView(head, 0, e.headLen)) != e.headHash);
+  if (e == null || e.path != f.path || size < e.offset || replaced) e = _Entry(path: f.path);
+  e
+    ..headLen = head.length
+    ..headHash = _hash(head);
   if (e.skip) {
     e
       ..size = size
@@ -293,21 +367,78 @@ void _index(_Entry e, String line) {
   }
 }
 
+/// A conversation on the machine, as the index knows it ([recentConversations]).
+class RecentConversation {
+  final String claudeId;
+  final String name;
+  final String cwd;
+
+  /// The first and the last message.
+  final int startedAtMs;
+  final int lastAtMs;
+  const RecentConversation(
+      {required this.claudeId, required this.name, required this.cwd, required this.startedAtMs, required this.lastAtMs});
+}
+
+/// The [limit] most recently written conversations under [configDir] that the index in
+/// [indexDir] knows and that have a message, newest first, leaving out [skip] (running or
+/// deleted ones). Reads the index only (a conversation not indexed yet is left out).
+List<RecentConversation> recentConversations(
+    {required String configDir, required String indexDir, int limit = 30, Set<String> skip = const {}}) {
+  final out = <RecentConversation>[];
+  for (final (id, _, at) in _transcripts(configDir).all) {
+    if (out.length >= limit) break;
+    if (skip.contains(id)) continue;
+    final e = _loadEntry(indexDir, id);
+    if (e == null || e.skip || e.msgs.isEmpty) continue;
+    final times = [for (final m in e.msgs) m[1] as int];
+    out.add(RecentConversation(
+      claudeId: id,
+      name: e.name,
+      cwd: e.cwd,
+      startedAtMs: times.reduce(min),
+      lastAtMs: at.millisecondsSinceEpoch,
+    ));
+  }
+  return out;
+}
+
 /// Brings the whole index in [indexDir] up to date (the host does this in the background
 /// when it starts, so the first search is quick) and drops entries of conversations that
 /// are gone.
 void updateSearchIndex({required String configDir, required String indexDir}) {
-  final all = _transcripts(configDir);
+  _removeStaleTemps(indexDir);
+  final (:all, :complete) = _transcripts(configDir);
   for (final (id, f, at) in all) {
     final prev = _loadEntry(indexDir, id);
     if (prev != null && prev.path == f.path && prev.modifiedMs == at.millisecondsSinceEpoch) continue;
     final next = _update(f, at, prev);
     if (next != null) _saveEntry(indexDir, id, next);
   }
-  _prune(indexDir, {for (final t in all) t.$1});
+  if (complete) _prune(indexDir, {for (final t in all) t.$1});
+}
+
+/// A temporary file older than this is left over from a save that never finished.
+const _staleTemp = Duration(minutes: 10);
+
+/// Removes temporary files of saves that never finished (a fresh one may be another
+/// writer's, about to be renamed).
+void _removeStaleTemps(String indexDir) {
+  try {
+    final d = Directory(indexDir);
+    if (!d.existsSync()) return;
+    final before = DateTime.now().subtract(_staleTemp);
+    for (final f in d.listSync()) {
+      if (f is! File || !f.path.endsWith('.tmp')) continue;
+      try {
+        if (f.lastModifiedSync().isBefore(before)) f.deleteSync();
+      } catch (_) {}
+    }
+  } catch (_) {}
 }
 
 void _prune(String indexDir, Set<String> keep) {
+  _removeStaleTemps(indexDir);
   try {
     final d = Directory(indexDir);
     if (!d.existsSync()) return;
@@ -324,11 +455,14 @@ void _prune(String indexDir, Set<String> keep) {
 /// [perSession] hits per conversation (its newest messages first) and [limit] in all. With
 /// [indexDir] the index there is used and brought up to date while [budget] lasts (a
 /// conversation not indexed yet when it runs out is left out, and the result is marked
-/// truncated); without, every transcript is read.
+/// truncated); without, every transcript is read. With [save] false the index is read but
+/// not written (another update of it is in flight): what is out of date is read for this
+/// search only.
 TranscriptSearch searchTranscripts({
   required String configDir,
   required String query,
   String? indexDir,
+  bool save = true,
   int limit = 40,
   int perSession = 3,
   Duration budget = const Duration(seconds: 4),
@@ -337,7 +471,7 @@ TranscriptSearch searchTranscripts({
   final q = query.trim().toLowerCase();
   if (q.length < minSearchLength) return const TranscriptSearch([]);
   final started = clock();
-  final all = _transcripts(configDir);
+  final (:all, :complete) = _transcripts(configDir);
   final hits = <TranscriptHit>[];
   var truncated = false;
   for (final (id, f, at) in all) {
@@ -354,7 +488,7 @@ TranscriptSearch searchTranscripts({
         truncated = true;
       } else {
         e = _update(f, at, prev);
-        if (e != null && indexDir != null) _saveEntry(indexDir, id, e);
+        if (e != null && indexDir != null && save) _saveEntry(indexDir, id, e);
       }
     }
     if (e == null || e.skip) continue;
@@ -379,7 +513,7 @@ TranscriptSearch searchTranscripts({
       ));
     }
   }
-  if (indexDir != null) _prune(indexDir, {for (final t in all) t.$1});
+  if (indexDir != null && save && complete) _prune(indexDir, {for (final t in all) t.$1});
   return TranscriptSearch(hits, truncated: truncated);
 }
 

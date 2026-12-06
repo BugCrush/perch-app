@@ -177,6 +177,19 @@ void main() {
       expect((await manager.list()).single.accountId, 'home');
     });
 
+    test('a session that comes back under a new id is reported as moved (its mutes follow it)', () async {
+      transcript(cid);
+      external.entries = [external.entry(pid: 4242, sessionId: cid, cwd: work.path)];
+      await manager.list();
+      final moves = <(String, String)>[];
+      manager.onSessionMoved = (from, to) => moves.add((from, to));
+      // Claude Code does not list the resumed session yet: Perch finds it as pid:<pid>.
+      onLaunch = (l) => external.entries.add(external.entry(pid: ++nextPid, cwd: work.path));
+      final s = await manager.switchAccount(cid, 'home');
+      expect(s.id, isNot(cid));
+      expect(moves, [(cid, s.id)]);
+    });
+
     test("to the machine's own login: no token", () async {
       transcript(cid);
       accounts.setActive('work');
@@ -208,6 +221,26 @@ void main() {
       expect(external.kills, isEmpty);
     });
 
+    test('the resume fails after the session ended: it stays listed and the owner is told how to resume it', () async {
+      transcript(cid);
+      external.entries = [external.entry(pid: 4242, sessionId: cid, cwd: work.path)];
+      await manager.list();
+      onLaunch = (_) {}; // Claude Code never shows up in the new window
+      Object? error;
+      try {
+        await manager.switchAccount(cid, 'home');
+      } catch (e) {
+        error = e;
+      }
+      expect(error, isA<StateError>());
+      final message = (error as StateError).message;
+      expect(message, contains('claude --resume $cid'));
+      expect(message, contains(work.path));
+      expect(message, isNot(contains('sk-ant')));
+      final listed = (await manager.list()).where((s) => s.id == cid).single;
+      expect(listed.live, isFalse);
+    });
+
     test('resume keeps the account it ran on', () async {
       transcript(cid);
       external.entries = [external.entry(pid: 4242, sessionId: cid, cwd: work.path)];
@@ -235,6 +268,28 @@ void main() {
         expect(r.stdout, tokenWork);
         expect(File(path).existsSync(), isFalse, reason: 'it deletes itself');
       }
+    });
+
+    test('Terminal cannot open the window: the token file is deleted at once', () async {
+      final run = '${tmp.path}${sep}run';
+      final l = TerminalLaunch(
+          cwd: work.path, executable: 'claude', args: const [], environment: const {oauthTokenVariable: tokenWork});
+      await expectLater(
+          openTerminalAppWindow(l,
+              runDir: run,
+              run: (exe, args) async => ProcessResult(1, exe == '/usr/bin/osascript' ? 1 : 0, '', 'no Terminal')),
+          throwsA(isA<StateError>()));
+      expect(Directory(run).listSync(), isEmpty);
+    }, skip: Platform.isMacOS ? false : 'macOS only');
+
+    test('host start: token files and setup-token logs left in the run folder are deleted', () {
+      final run = Directory('${tmp.path}${sep}run')..createSync();
+      for (final n in ['account-1.sh', 'setup-2.log', 'keep.txt']) {
+        File('${run.path}$sep$n').writeAsStringSync('x');
+      }
+      removeLeftoverSecretFiles(run.path);
+      expect(run.listSync().map((f) => f.uri.pathSegments.last), ['keep.txt']);
+      removeLeftoverSecretFiles('${tmp.path}${sep}missing'); // no folder: nothing to do
     });
   });
 

@@ -272,6 +272,41 @@ void main() {
       await settle();
     });
 
+    test('a restart while the first run still waits for its link: the old run cannot fail the new one', () async {
+      firstScreen = banner; // no link yet
+      final first = flows.handle(const AccountSignIn(flowId: 'f5', action: AccountSignInActions.start, label: 'Work'));
+      await waitUntil(() => consoles.isNotEmpty && consoles.single.started);
+      await flows.handle(const AccountSignIn(flowId: 'f5', action: AccountSignInActions.atMachine, label: 'Work'));
+      await first;
+      await Future<void>.delayed(const Duration(milliseconds: 500)); // past the first run's link timeout
+      expect(updates.map((u) => u.state), isNot(contains(AccountSignInStates.failed)));
+      expect(updates.last.state, AccountSignInStates.atMachine);
+      expect(consoles.last.closed, isFalse);
+    });
+
+    test('a refused code whose new link is still awaited, then cancel: cancelled, never failed after', () async {
+      await flows.handle(const AccountSignIn(flowId: 'f6', action: AccountSignInActions.start, label: 'Work'));
+      final c = consoles.single;
+      c.onType = (_) => c.screen_ = rejectedScreen; // Enter shows no new link
+      final code = flows.handle(const AccountSignIn(flowId: 'f6', action: AccountSignInActions.code, code: 'wrong#code'));
+      await Future<void>.delayed(const Duration(milliseconds: 100));
+      await flows.handle(const AccountSignIn(flowId: 'f6', action: AccountSignInActions.cancel));
+      await code;
+      await Future<void>.delayed(const Duration(milliseconds: 500));
+      expect(updates.last.state, AccountSignInStates.cancelled);
+      expect(updates.map((u) => u.state), isNot(contains(AccountSignInStates.failed)));
+    });
+
+    test('cancel while the link is awaited: cancelled, never failed after', () async {
+      firstScreen = banner;
+      final first = flows.handle(const AccountSignIn(flowId: 'f7', action: AccountSignInActions.start, label: 'Work'));
+      await waitUntil(() => consoles.isNotEmpty && consoles.single.started);
+      await flows.handle(const AccountSignIn(flowId: 'f7', action: AccountSignInActions.cancel));
+      await first;
+      expect(updates.last.state, AccountSignInStates.cancelled);
+      expect(updates.map((u) => u.state), isNot(contains(AccountSignInStates.failed)));
+    });
+
     test('a bad label is refused before anything runs', () async {
       await expectLater(flows.handle(const AccountSignIn(flowId: 'f1', action: AccountSignInActions.start, label: '  ')),
           throwsA(isA<ArgumentError>()));

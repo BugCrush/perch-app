@@ -2,12 +2,14 @@ import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
 
+import 'package:perch_host/src/compatibility.dart';
 import 'package:perch_host/src/host_state.dart';
 import 'package:perch_host/src/inbox.dart' show wrapInboxText;
 import 'package:perch_host/src/input_idle.dart' show PerchKeyLog;
 import 'package:perch_host/src/push_notifier.dart';
 import 'package:perch_host/src/session_manager.dart' show trustReason;
 import 'package:perch_host/src/terminal_prompts.dart' show trustFolderTool;
+import 'package:perch_host/src/version_store.dart';
 import 'package:perch_protocol/perch_protocol.dart';
 import 'package:test/test.dart';
 
@@ -214,6 +216,143 @@ void main() {
     expect(sent.last.note.kind, PushKinds.withdraw);
   });
 
+  group('two open cards in one session', () {
+    test('a second card answered at once does not cost the first its notification', () async {
+      source.opened.add((sessionId: sid, prompt: question('toolu_a')));
+      source.opened.add((sessionId: sid, prompt: permission('toolu_b', 'Bash')));
+      source.closed.add((sessionId: sid, promptId: 'toolu_b'));
+      await settled();
+      await settled();
+      expect(sent.map((s) => s.note.promptId), ['toolu_a']);
+      expect(sent.single.note.body, 'Fix login: asked a question');
+    });
+
+    test('answering the newer card keeps the notification while the older is open', () async {
+      source.opened.add((sessionId: sid, prompt: question('toolu_a')));
+      await settled();
+      source.opened.add((sessionId: sid, prompt: question('toolu_b')));
+      await settled();
+      expect(sent, hasLength(2));
+      source.closed.add((sessionId: sid, promptId: 'toolu_b'));
+      await settled();
+      await settled();
+      expect(sent.where((s) => s.note.isWithdraw), isEmpty, reason: 'toolu_a is still open');
+      expect(sent, hasLength(2), reason: 'the same words: no second buzz');
+      source.closed.add((sessionId: sid, promptId: 'toolu_a'));
+      await settled();
+      await settled();
+      expect(sent.last.note.kind, PushKinds.withdraw);
+    });
+
+    test('answering the newer card of other words tells the older again', () async {
+      source.opened.add((sessionId: sid, prompt: question('toolu_a')));
+      await settled();
+      source.opened.add((sessionId: sid, prompt: permission('toolu_b', 'Bash')));
+      await settled();
+      source.closed.add((sessionId: sid, promptId: 'toolu_b'));
+      await settled();
+      await settled();
+      expect(sent.map((s) => s.note.kind), ['question', 'permission', 'question']);
+      expect(sent.last.note.promptId, 'toolu_a');
+    });
+
+    test('answering the older card first withdraws nothing; the newer one then withdraws', () async {
+      source.opened.add((sessionId: sid, prompt: question('toolu_a')));
+      await settled();
+      source.opened.add((sessionId: sid, prompt: question('toolu_b')));
+      await settled();
+      source.closed.add((sessionId: sid, promptId: 'toolu_a'));
+      await settled();
+      expect(sent.where((s) => s.note.isWithdraw), isEmpty);
+      source.closed.add((sessionId: sid, promptId: 'toolu_b'));
+      await settled();
+      await settled();
+      expect(sent.last.note.kind, PushKinds.withdraw);
+    });
+  });
+
+  test('a card answered, a follow-up card opened and answered at once: the notification is withdrawn', () async {
+    source.opened.add((sessionId: sid, prompt: question('toolu_a')));
+    await settled();
+    source.closed.add((sessionId: sid, promptId: 'toolu_a'));
+    source.opened.add((sessionId: sid, prompt: question('toolu_b')));
+    source.closed.add((sessionId: sid, promptId: 'toolu_b'));
+    await settled();
+    await settled();
+    expect(sent.map((s) => s.note.kind), ['question', PushKinds.withdraw]);
+  });
+
+  group('after a host restart', () {
+    late PushNotifier again;
+
+    PushNotifier restart() {
+      again = PushNotifier(
+        source: source,
+        state: state,
+        machineName: 'Desk',
+        settle: settle,
+        restoreGrace: settle * 4,
+        clock: () => now,
+        poster: notifier.poster,
+      )..start();
+      return again;
+    }
+
+    File shownFile() => File('${tmp.path}${Platform.pathSeparator}push-shown.json');
+
+    test('what is shown is kept in the state folder without its words', () async {
+      source.opened.add((sessionId: sid, prompt: permission('toolu_1', 'Bash')));
+      await settled();
+      final raw = shownFile().readAsStringSync();
+      expect(raw, contains(sid));
+      expect(raw, contains('toolu_1'));
+      for (final s in ['Fix login', 'Bash', 'wants']) {
+        expect(raw.contains(s), isFalse, reason: s);
+      }
+      source.closed.add((sessionId: sid, promptId: 'toolu_1'));
+      await settled();
+      expect(shownFile().readAsStringSync().contains(sid), isFalse);
+    });
+
+    test('a card no longer open after the restart is withdrawn', () async {
+      source.opened.add((sessionId: sid, prompt: question('toolu_1')));
+      await settled();
+      await notifier.dispose();
+      notifier = restart();
+      await Future<void>.delayed(settle * 8);
+      await notifier.idle;
+      expect(sent.map((s) => s.note.kind), ['question', PushKinds.withdraw]);
+    });
+
+    test('a card found again after the restart does not buzz twice, and its answer withdraws', () async {
+      source.opened.add((sessionId: sid, prompt: question('toolu_1')));
+      await settled();
+      await notifier.dispose();
+      notifier = restart();
+      source.opened.add((sessionId: sid, prompt: question('toolu_1')));
+      await Future<void>.delayed(settle * 8);
+      await notifier.idle;
+      expect(sent, hasLength(1));
+      source.closed.add((sessionId: sid, promptId: 'toolu_1'));
+      await settled();
+      expect(sent.last.note.kind, PushKinds.withdraw);
+    });
+
+    test('a finished turn stays while the session is idle, and goes when it works again', () async {
+      source.state(sid, SessionState.working);
+      source.state(sid, SessionState.idle);
+      await settled();
+      await notifier.dispose();
+      notifier = restart();
+      await Future<void>.delayed(settle * 8);
+      await notifier.idle;
+      expect(sent, hasLength(1));
+      source.state(sid, SessionState.working);
+      await settled();
+      expect(sent.last.note.kind, PushKinds.withdraw);
+    });
+  });
+
   test('blocked, then moving on withdraws', () async {
     source.state(sid, SessionState.working);
     source.state(sid, SessionState.blocked, reason: 'Something went wrong');
@@ -369,6 +508,269 @@ void main() {
       expect(sent.single.note.kind, PushKinds.finished);
     });
 
+    test('Perch\'s keys after the owner\'s input do not hide the owner', () async {
+      await notifier.dispose();
+      var ownerIdle = const Duration(seconds: 30);
+      final keys = PerchKeyLog(clock: () => now, sampler: () async => ownerIdle);
+      notifier = PushNotifier(
+        source: source,
+        state: state,
+        machineName: 'Desk',
+        settle: settle,
+        clock: () => now,
+        perchKeys: keys,
+        // The latest input: Perch's keys, 2 s ago.
+        inputIdle: () async => const Duration(seconds: 2),
+        poster: atDesk.poster,
+      )..start();
+      now = now.subtract(const Duration(seconds: 2));
+      await keys.begin();
+      keys.ended();
+      now = now.add(const Duration(seconds: 2));
+      source.state(sid, SessionState.working);
+      source.state(sid, SessionState.idle);
+      await settled();
+      expect(sent, isEmpty, reason: 'the owner typed 32 s ago');
+
+      // The owner left long before Perch typed: told.
+      ownerIdle = const Duration(minutes: 5);
+      now = now.subtract(const Duration(seconds: 2));
+      final away = PerchKeyLog(clock: () => now, sampler: () async => ownerIdle);
+      await away.begin();
+      away.ended();
+      now = now.add(const Duration(seconds: 2));
+      await notifier.dispose();
+      notifier = PushNotifier(
+        source: source,
+        state: state,
+        machineName: 'Desk',
+        settle: settle,
+        clock: () => now,
+        perchKeys: away,
+        inputIdle: () async => const Duration(seconds: 2),
+        poster: atDesk.poster,
+      )..start();
+      source.state(sid, SessionState.working);
+      source.state(sid, SessionState.idle);
+      await settled();
+      expect(sent.single.note.kind, PushKinds.finished);
+    });
+
+    test('a card still open after the owner left is told on a later check', () async {
+      await notifier.dispose();
+      var checks = 0;
+      notifier = PushNotifier(
+        source: source,
+        state: state,
+        machineName: 'Desk',
+        settle: settle,
+        recheck: settle * 3,
+        rechecks: 3,
+        clock: () => now,
+        inputIdle: () async {
+          checks++;
+          return idle;
+        },
+        poster: atDesk.poster,
+      )..start();
+      source.opened.add((sessionId: sid, prompt: question('toolu_1')));
+      await settled();
+      expect(sent, isEmpty);
+      idle = const Duration(minutes: 2);
+      await Future<void>.delayed(settle * 8);
+      await notifier.idle;
+      expect(sent.single.note.promptId, 'toolu_1');
+
+      // A card answered meanwhile is not told; a finished turn is not checked again.
+      idle = const Duration(seconds: 5);
+      source.opened.add((sessionId: other, prompt: question('toolu_2')));
+      source.state(sid, SessionState.working);
+      source.state(sid, SessionState.idle);
+      await settled();
+      source.closed.add((sessionId: other, promptId: 'toolu_2'));
+      idle = const Duration(minutes: 2);
+      await Future<void>.delayed(settle * 6);
+      await notifier.idle;
+      expect(sent, hasLength(1));
+
+      // At most [rechecks] times.
+      idle = const Duration(seconds: 5);
+      checks = 0;
+      source.opened.add((sessionId: other, prompt: question('toolu_3')));
+      await Future<void>.delayed(settle * 14);
+      expect(checks, 4, reason: 'the first decision and 3 checks');
+      expect(sent, hasLength(1));
+    });
+
+    test('usage back and a changed resume wait for the owner to be away; the relay pool does not', () async {
+      notifier.usageBack([sid]);
+      notifier.resumedChanged(sid, 'Resumed without the subagent');
+      notifier.relayPool(80);
+      await settled();
+      expect(sent.map((s) => s.note.kind), [PushKinds.relayPool]);
+
+      idle = const Duration(minutes: 2);
+      notifier.usageBack([sid, other]);
+      notifier.resumedChanged(sid, 'Resumed without the subagent');
+      await settled();
+      expect(sent.map((s) => s.note.kind),
+          unorderedEquals([PushKinds.relayPool, PushKinds.usageBack, PushKinds.resumedChanged]));
+      expect(sent.firstWhere((s) => s.note.kind == PushKinds.usageBack).note.sessionIds, [sid, other]);
+    });
+
+    test('a drift is notified once per version, only while the owner is away, without screen content', () async {
+      state.setPushKinds('phone', [PushKinds.drift]);
+      final store = VersionStore.load(tmp.path);
+      final compat = CompatibilityTracker(store: store)..setVersion('2.1.340');
+      notifier.watchCompatibility(compat);
+      compat.drift(reason: 'Claude Code shows a dialog Perch cannot recognise.', session: 'Fix login (x)', expected: 'a question',
+          screen: 'Secret screen line');
+      await settled();
+      expect(sent, isEmpty, reason: 'at the machine: the host window says it');
+
+      idle = const Duration(minutes: 2);
+      compat.setSelfTestEnabled(true); // any later change while it still shows
+      await settled();
+      final n = sent.single.note;
+      expect(n.kind, PushKinds.drift);
+      expect(n.sessionId, driftPushId);
+      expect(n.body, 'Claude Code 2.1.340 changed: Perch may not read it correctly');
+      expect(sent.single.raw, isNot(contains('Secret')));
+
+      compat.setSelfTestEnabled(false);
+      await settled();
+      expect(sent, hasLength(1), reason: 'once per version');
+      // A restarted host shows the stored drift again but does not buzz again.
+      final again = CompatibilityTracker(store: VersionStore.load(tmp.path));
+      notifier.watchCompatibility(again);
+      again.setVersion('2.1.340');
+      await settled();
+      expect(sent, hasLength(1));
+      await compat.close();
+      await again.close();
+    });
+
+    group('drift', () {
+      late CompatibilityTracker compat;
+      late int status;
+      setUp(() async {
+        await notifier.dispose();
+        status = 200;
+        notifier = PushNotifier(
+          source: source,
+          state: state,
+          machineName: 'Desk',
+          settle: settle,
+          recheck: settle * 3,
+          rechecks: 3,
+          retryDelays: const [],
+          clock: () => now,
+          inputIdle: () async => idle,
+          poster: (uri, headers, body) async {
+            await atDesk.poster(uri, headers, body);
+            return (status: status, body: '{}');
+          },
+        )..start();
+        state.setPushKinds('phone', [PushKinds.drift]);
+        compat = CompatibilityTracker(store: VersionStore.load(tmp.path))..setVersion('2.1.340');
+        notifier.watchCompatibility(compat);
+      });
+      tearDown(() => compat.close());
+
+      void drift() => compat.drift(reason: 'r', session: 's', expected: 'e');
+
+      test('skipped while the owner was at the machine: told once they leave, with nothing else changing', () async {
+        // Before: told only if the status changed again after the owner left.
+        drift();
+        await settled();
+        expect(sent, isEmpty);
+        idle = const Duration(minutes: 2);
+        await Future<void>.delayed(settle * 8);
+        await notifier.idle;
+        expect(sent.single.note.kind, PushKinds.drift);
+        expect(compat.store.driftNotified, {'2.1.340'});
+      });
+
+      test('at most a few checks while the owner stays at the machine', () async {
+        drift();
+        await Future<void>.delayed(settle * 20);
+        await notifier.idle;
+        expect(sent, isEmpty);
+        idle = const Duration(minutes: 2);
+        await Future<void>.delayed(settle * 8);
+        expect(sent, isEmpty, reason: 'given up after 3 checks; the next change of the status tries again');
+      });
+
+      test('a drift seen in a session of unknown version is not notified', () async {
+        idle = const Duration(minutes: 2);
+        compat.drift(reason: 'r', session: 's', expected: 'e', ofSession: true);
+        await settled();
+        expect(compat.current.status, CompatibilityStatus.drifted);
+        expect(sent, isEmpty);
+        expect(compat.store.driftNotified, isEmpty);
+      });
+
+      test('marked as told only once the relay took it', () async {
+        idle = const Duration(minutes: 2);
+        status = 503;
+        drift();
+        await settled();
+        expect(sent, hasLength(1));
+        expect(compat.store.driftNotified, isEmpty);
+        status = 200;
+        await Future<void>.delayed(settle * 8);
+        await notifier.idle;
+        expect(sent, hasLength(2));
+        expect(compat.store.driftNotified, {'2.1.340'});
+      });
+
+      test('only to apps that show it, and withdrawn when the drift clears', () async {
+        // A 1.1.0 app showed it as a session and opened a session screen for "perch:drift".
+        state
+          ..approveDevice('old-app', name: 'Old', permission: DevicePermissions.full)
+          ..confirmKey('old-app');
+        idle = const Duration(minutes: 2);
+        drift();
+        await settled();
+        expect([for (final s in sent) s.body['devices']], [
+          ['phone']
+        ]);
+        compat.selfTestStarted();
+        compat.selfTestFinished(version: '2.1.340', passed: true);
+        await settled();
+        expect([for (final s in sent) s.note.kind], [PushKinds.drift, PushKinds.withdraw]);
+        expect(sent.last.note.sessionId, driftPushId);
+        expect(sent.last.body['devices'], ['phone']);
+      });
+
+      test('a told drift that cleared while the host was down is withdrawn after a restart', () async {
+        idle = const Duration(minutes: 2);
+        drift();
+        await settled();
+        expect(sent, hasLength(1));
+        await notifier.dispose();
+        final again = PushNotifier(
+          source: source,
+          state: state,
+          machineName: 'Desk',
+          settle: settle,
+          restoreGrace: settle * 2,
+          clock: () => now,
+          inputIdle: () async => idle,
+          poster: atDesk.poster,
+        )..start();
+        notifier = again;
+        final passed = CompatibilityTracker(store: VersionStore.load(tmp.path))..setVersion('2.1.340');
+        addTearDown(passed.close);
+        passed.selfTestFinished(version: '2.1.340', passed: true);
+        again.watchCompatibility(passed);
+        await Future<void>.delayed(settle * 6);
+        await again.idle;
+        expect(sent.last.note.kind, PushKinds.withdraw);
+        expect(sent.last.note.sessionId, driftPushId);
+      });
+    });
+
     test('an unreadable idle time falls back to the terminal rule', () async {
       idle = null;
       notifier.onHook({'hook_event_name': 'UserPromptSubmit', 'session_id': sid, 'prompt': 'typed by hand'});
@@ -460,6 +862,132 @@ void main() {
     source.opened.add((sessionId: other, prompt: question('toolu_2')));
     await settled();
     expect(sent, isEmpty);
+  });
+
+  group('when the relay fails', () {
+    late List<int> answers;
+    late List<String> attempts;
+
+    PushNotifier failing({List<Duration> delays = const [Duration(milliseconds: 5), Duration(milliseconds: 10)]}) =>
+        PushNotifier(
+          source: source,
+          state: state,
+          machineName: 'Desk',
+          settle: settle,
+          retryDelays: delays,
+          clock: () => now,
+          poster: (uri, headers, body) async {
+            final j = jsonDecode(body) as Map<String, dynamic>;
+            final note = openPush(phoneKey(), state.machineId, j['payload'] as String)!;
+            attempts.add(note.kind);
+            final status = answers.isEmpty ? 200 : answers.removeAt(0);
+            if (status == 0) throw const SocketException('no route');
+            if (status == 200) sent.add(Sent(uri, headers, body, j, note));
+            return (status: status, body: '{}');
+          },
+        )..start();
+
+    setUp(() async {
+      await notifier.dispose();
+      answers = [];
+      attempts = [];
+    });
+
+    test('a failed post is tried again, at most twice', () async {
+      notifier = failing();
+      answers = [0, 503];
+      source.opened.add((sessionId: sid, prompt: question('toolu_1')));
+      await settled();
+      expect(attempts, ['question', 'question', 'question']);
+      expect(sent.single.note.kind, 'question');
+
+      answers = [0, 0, 0];
+      source.opened.add((sessionId: other, prompt: question('toolu_2')));
+      await settled();
+      expect(attempts.skip(3), ['question', 'question', 'question'], reason: 'three attempts in all');
+    });
+
+    test('a refusal is not tried again', () async {
+      notifier = failing();
+      answers = [403];
+      source.opened.add((sessionId: sid, prompt: question('toolu_1')));
+      await settled();
+      expect(attempts, ['question']);
+    });
+
+    test('a failed post that a newer one for its session replaced is not tried again', () async {
+      notifier = failing(delays: [settle * 3]);
+      answers = [0];
+      source.opened.add((sessionId: sid, prompt: question('toolu_1')));
+      await Future<void>.delayed(settle * 2);
+      source.closed.add((sessionId: sid, promptId: 'toolu_1'));
+      await Future<void>.delayed(settle * 6);
+      await notifier.idle;
+      expect(attempts, ['question', PushKinds.withdraw]);
+    });
+
+    test('a slow device does not hold back the others', () async {
+      state.approveDevice('pixel', name: 'Pixel', permission: DevicePermissions.full);
+      state.confirmKey('pixel');
+      final hang = Completer<void>();
+      final got = <String>[];
+      notifier = PushNotifier(
+        source: source,
+        state: state,
+        machineName: 'Desk',
+        settle: settle,
+        clock: () => now,
+        poster: (uri, headers, body) async {
+          final j = jsonDecode(body) as Map<String, dynamic>;
+          final d = (j['devices'] as List).single as String;
+          if (d == 'pixel') await hang.future;
+          got.add('$d ${j['withdraw'] == true ? 'withdraw' : 'note'}');
+          return (status: 200, body: '{}');
+        },
+      )..start();
+      source.opened.add((sessionId: sid, prompt: question('toolu_1')));
+      await Future<void>.delayed(settle * 3);
+      source.closed.add((sessionId: sid, promptId: 'toolu_1'));
+      await Future<void>.delayed(settle * 3);
+      expect(got, ['phone note', 'phone withdraw']);
+      hang.complete();
+      await notifier.idle;
+      expect(got, ['phone note', 'phone withdraw', 'pixel note', 'pixel withdraw']);
+    });
+  });
+
+  test('what was not sent while remote access was stopped is not taken as shown', () async {
+    notifier.enabled = false;
+    source.opened.add((sessionId: sid, prompt: question('toolu_1')));
+    await settled();
+    notifier.enabled = true;
+    source.closed.add((sessionId: sid, promptId: 'toolu_1'));
+    source.opened.add((sessionId: sid, prompt: question('toolu_2')));
+    await settled();
+    await settled();
+    expect(sent.map((s) => s.note.kind), ['question'], reason: 'the new card buzzes; nothing to withdraw');
+    expect(File('${tmp.path}${Platform.pathSeparator}$pushShownFile').readAsStringSync(), contains('toolu_2'));
+  });
+
+  test('a session that moved to a new id names its earlier ids (a mute set under them holds)', () async {
+    notifier.sessionMoved(sid, other);
+    source.summaries[other] = source.summaries[sid]!;
+    source.opened.add((sessionId: other, prompt: question('toolu_1')));
+    await settled();
+    expect(sent.single.note.formerIds, {
+      other: [sid]
+    });
+    notifier.sessionMoved(other, 'pid:7');
+    notifier.usageBack(['pid:7', sid]);
+    await settled();
+    expect(sent.last.note.kind, PushKinds.usageBack);
+    expect(sent.last.note.formerIds, {
+      'pid:7': [other, sid]
+    });
+    // Other sessions name none.
+    source.opened.add((sessionId: sid, prompt: question('toolu_2')));
+    await settled();
+    expect(sent.last.note.formerIds, isEmpty);
   });
 
   test('relay URLs become the push endpoint', () {

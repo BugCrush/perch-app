@@ -49,7 +49,12 @@ final _limitWaitLine = RegExp(r'Continuing (automatically|shortly)', caseSensiti
 
 /// Index of the last dialog footer line ("Enter to select", "Esc to cancel", …), or -1.
 int _footerIndex(List<String> lines) {
-  for (var i = lines.length - 1; i >= 0; i--) {
+  // Claude Code replaces its input box with its dialogs: a footer-like hint under a box
+  // that still shows, closed by its rule, is the status line ("ctrl+g to edit in Notepad"
+  // while the box holds several lines, 2.1.332), not a dialog's footer.
+  final box = _inputBox(lines);
+  final below = box != null && box.end < lines.length ? box.end : lines.length;
+  for (var i = below - 1; i >= 0; i--) {
     if (_footer.hasMatch(lines[i]) && !_limitWaitLine.hasMatch(lines[i])) return i;
   }
   return -1;
@@ -138,6 +143,17 @@ _Dialog _parse(List<String> lines) {
       last--;
     }
     if (_parseNumbered(lines[last]) == null) return _noDialog;
+    // A numbered list in Claude Code's input box (a message pasted there, nothing drawn
+    // under the box) is the box's text, not a dialog's options. Only when the box's own
+    // first row is not an option: a dialog with no text above its options has that shape.
+    final box = _inputBox(lines);
+    if (box != null &&
+        box.end < lines.length &&
+        last > box.start &&
+        last < box.end &&
+        _parseNumbered(lines[box.start]) == null) {
+      return _noDialog;
+    }
     end = last + 1;
   }
   final found = <({DialogOption o, int line})>[];
@@ -286,6 +302,111 @@ bool showsDialog(String screen) {
 }
 
 final _panelFooter = RegExp(r'Esc to close', caseSensitive: false);
+
+/// What the screen says about the Enter that would submit a message just pasted into Claude
+/// Code's input box.
+enum PastedCheck {
+  /// The input box still shows: press Enter.
+  ok,
+
+  /// One of Claude Code's dialogs or panels opened instead of the box (a permission request
+  /// that came up between the check and the paste): Enter would answer it.
+  dialog,
+
+  /// The box shows other text before the message: the owner's unsent draft. Enter would
+  /// send both.
+  draft,
+}
+
+/// Looks at [screen], read after [text] was pasted and before its Enter. A footer-like hint
+/// under a box that still shows is not a dialog (Claude Code replaces its box with its
+/// dialogs and panels).
+PastedCheck checkPasted(String screen, String text) {
+  if (showsDialog(screen) && !isPromptReady(screen) && !_boxShows(screen, text)) return PastedCheck.dialog;
+  final box = inputBoxText(screen) ?? _boxRowsText(_lines(screen));
+  if (box != null) {
+    // Compared without white space: the box wraps long text over several rows. A long
+    // paste shows as "[Pasted text #1 +12 lines]". When the box shows the message (or that)
+    // at its end with something before it, that something was there already.
+    final have = _compact(box), mine = _compact(text);
+    String? before;
+    if (mine.isNotEmpty && have.endsWith(mine)) {
+      before = have.substring(0, have.length - mine.length);
+    } else if (_pastedLabel.firstMatch(have) case final m?) {
+      before = have.substring(0, m.start);
+    }
+    if (before != null && before.isNotEmpty) return PastedCheck.draft;
+  }
+  return PastedCheck.ok;
+}
+
+/// Whether Claude Code's input box, closed by its rule and with no dialog footer on screen,
+/// shows [text] at its end (a message starting with a numbered list reads like a dialog's
+/// options otherwise).
+bool _boxShows(String screen, String text) {
+  final lines = _lines(screen);
+  if (_footerIndex(lines) >= 0) return false;
+  final box = _boxRowsText(lines);
+  final mine = _compact(text);
+  return box != null && mine.isNotEmpty && _compact(box).endsWith(mine);
+}
+
+/// The input box's rows as text (see [inputBoxText]) when a rule closes the box, whether or
+/// not its rows also parse as options.
+String? _boxRowsText(List<String> lines) {
+  final box = _inputBox(lines);
+  if (box == null || box.end >= lines.length) return null;
+  final rows = lines.sublist(box.start, box.end).map((l) => l.trim()).toList();
+  rows[0] = rows[0].replaceFirst(RegExp(r'^[❯>]\s?'), '');
+  return rows.join('\n').trim();
+}
+
+String _compact(String s) => s.replaceAll(RegExp(r'\s+'), '');
+
+final _pastedLabel = RegExp(r'\[Pastedtext#\d+(\+\d+lines?)?\]$');
+
+/// The rows of Claude Code's input box in [lines]: from the row starting with `❯` (`>` in
+/// a plain console) just under a rule to the row before the next rule; the last such box.
+({int start, int end})? _inputBox(List<String> lines) {
+  for (var i = lines.length - 1; i >= 1; i--) {
+    final t = lines[i].trimLeft();
+    if ((t.startsWith('❯') || t.startsWith('>')) && _isRule(lines[i - 1])) {
+      var j = i + 1;
+      while (j < lines.length && !_isRule(lines[j])) {
+        j++;
+      }
+      return (start: i, end: j);
+    }
+  }
+  return null;
+}
+
+/// The text in Claude Code's input box (rows joined with line breaks, the `❯` left out), or
+/// null when no box shows. Its placeholder or a suggested next prompt reads as text here
+/// too: a plain screen has no colours to tell them from typed text (see [isPlaceholder]).
+String? inputBoxText(String screen) {
+  final lines = _lines(screen);
+  if (_parse(lines).options.isNotEmpty) return null;
+  final box = _inputBox(lines);
+  if (box == null) return null;
+  final rows = lines.sublist(box.start, box.end).map((l) => l.trim()).toList();
+  rows[0] = rows[0].replaceFirst(RegExp(r'^[❯>]\s?'), '');
+  return rows.join('\n').trim();
+}
+
+/// Index range of the input box rows in [lines] (for a coloured copy of the same screen).
+({int start, int end})? inputBoxRows(List<String> lines) => _inputBox(lines);
+
+/// Claude Code's placeholder in an empty input box (`Try "fix lint errors"`).
+bool isPlaceholder(String boxText) => RegExp(r'^Try "[^"\n]*"$').hasMatch(boxText.trim());
+
+/// Whether Claude Code's input box on [screen] holds text that is not its placeholder: an
+/// unsent draft, as far as a plain screen can tell (a suggested next prompt, drawn grey,
+/// looks the same here).
+bool hasDraftText(String screen) {
+  final t = inputBoxText(screen);
+  return t != null && t.isNotEmpty && !isPlaceholder(t);
+}
 
 /// Why [screen] looks like a dialog Perch can no longer read (a sign Claude Code changed),
 /// or null: options that parse but fit no known dialog, or a dialog footer at the bottom

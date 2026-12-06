@@ -54,7 +54,9 @@ void main() {
   });
 
   ReleaseSetup setupFor(String exe, String version,
-          {bool listening = false, String? Function(String action)? control}) =>
+          {bool listening = false,
+          String? Function(String action)? control,
+          Map<String, Object?>? status = const {'version': 'older', 'switches': true}}) =>
       ReleaseSetup(
         autostart: autostart,
         exe: exe,
@@ -62,6 +64,8 @@ void main() {
         defaultPort: 8787,
         environment: const {},
         listening: (_) async => listening,
+        // Never the real host: a fake status.
+        status: (_) async => status,
         control: (port, action) async => control?.call(action),
       );
 
@@ -126,8 +130,111 @@ void main() {
   test('the_same_release_again_only_makes_sure_it_runs', () async {
     final exe = release('0.3.0');
     await setupFor(exe, '0.3.0').run();
-    final r = await setupFor(exe, '0.3.0', listening: true, control: (_) => fail('no switch')).run();
+    final r = await setupFor(exe, '0.3.0',
+        listening: true, status: {'version': '0.3.0', 'switches': true}, control: (_) => fail('no switch')).run();
     expect(r.outcome, SetupOutcome.current);
+    // A host that does not answer the status question: as before, taken as current.
+    final quiet = await setupFor(exe, '0.3.0', listening: true, status: null, control: (_) => fail('no switch')).run();
+    expect(quiet.outcome, SetupOutcome.current);
+  });
+
+  test('a_run_cut_short_after_enable_still_switches_the_older_host_on_the_next_run', () async {
+    final first = release('0.3.0');
+    await setupFor(first, '0.3.0').run();
+    final next = release('0.3.1');
+    // The first run for 0.3.1 turned autostart to it, then was killed before it asked the
+    // host (no marker either).
+    await autostart.enable(AutostartSetup(
+        platform: native,
+        port: 8787,
+        repo: File(next).parent.path,
+        dart: '',
+        stateDir: state.path,
+        exe: next,
+        commit: 'v0.3.1',
+        release: '0.3.1'));
+    final asked = <String>[];
+    final r = await setupFor(next, '0.3.1', listening: true, status: {'version': '0.3.0', 'switches': true}, control: (a) {
+      asked.add(a);
+      return 'OK';
+    }).run();
+    expect(r.outcome, SetupOutcome.switching);
+    expect(asked, ['switch-when-idle']);
+  });
+
+  test('macos_the_old_hosts_window_is_recorded_before_it_is_asked_to_switch', () async {
+    final mac = Autostart(
+        platform: AutostartPlatform.macos,
+        stateDir: '${state.path}${sep}m',
+        run: runner.call,
+        launchAgentsDir: '${state.path}${sep}LaunchAgents',
+        userId: r'PC\someone');
+    final order = <String>[];
+    ReleaseSetup on(bool listening, String exe, String v) => ReleaseSetup(
+          autostart: mac,
+          exe: exe,
+          version: v,
+          environment: const {},
+          listening: (_) async => listening,
+          status: (_) async => {'version': '1.1.0'},
+          control: (_, a) async {
+            order.add(a);
+            return 'OK';
+          },
+          beforeSwitch: (port) async => order.add('record $port'),
+        );
+    await on(true, release('1.2.0'), '1.2.0').run();
+    expect(order, ['record 8787', 'switch-when-idle']);
+
+    // Nothing running: nothing to record.
+    order.clear();
+    await on(false, release('1.2.1'), '1.2.1').run();
+    expect(order, isEmpty);
+  });
+
+  test('windows_an_older_host_that_cannot_switch_safely_is_not_asked', () async {
+    final win = Autostart(
+        platform: AutostartPlatform.windows,
+        // A folder inside the test's own (on the Mac, `\` joins make file names, not folders).
+        stateDir: '${state.path}${sep}w',
+        run: runner.call,
+        launchAgentsDir: '${state.path}${sep}LaunchAgents',
+        userId: r'PC\someone');
+    final next = release('0.3.1');
+    final r = await ReleaseSetup(
+      autostart: win,
+      exe: next,
+      version: '0.3.1',
+      environment: const {},
+      listening: (_) async => true,
+      // 1.1.0 and older say no `switches`: asked, they quit and leave no host on Windows.
+      status: (_) async => {'version': '0.3.0'},
+      control: (_, _) async => fail('not asked'),
+    ).run();
+    expect(r.outcome, SetupOutcome.atNextLogin);
+    expect(r.lines.join(), contains('next log on'));
+    expect(r.lines.join(), isNot(contains('Q')), reason: 'Q quits the launcher too: no host until the next log on');
+  });
+
+  test('a_second_release_before_the_switch_keeps_the_folder_the_host_still_runs_from', () async {
+    final v1 = release('0.3.0');
+    await setupFor(v1, '0.3.0').run();
+    final v2 = release('0.3.1');
+    await setupFor(v2, '0.3.1', listening: true, control: (_) => null).run();
+    // The host still runs 0.3.0 (it did not switch yet); 0.3.2 arrives.
+    final v3 = release('0.3.2');
+    await setupFor(v3, '0.3.2', listening: true, control: (_) => null).run();
+    expect(File(v1).existsSync(), isTrue, reason: 'the running host\'s folder stays');
+    expect(File(v2).existsSync(), isTrue, reason: 'the previous one stays');
+    expect(autostart.load()!.setup.exe, v3);
+    // Once the host started by the current launcher runs, the old launchers go, and the
+    // next release prunes 0.3.0.
+    autostart.deleteStaleLaunchers(running: autostart.load()!.launcherPath);
+    final v4 = release('0.3.3');
+    await setupFor(v4, '0.3.3', listening: true, control: (_) => null).run();
+    expect(File(v1).existsSync(), isFalse);
+    expect(File(v2).existsSync(), isFalse);
+    expect(File(v3).existsSync(), isTrue);
   });
 
   test('a_test_host_never_takes_the_main_hosts_task_and_only_release_builds_switch', () async {
@@ -142,6 +249,7 @@ void main() {
       version: '0.3.0',
       environment: {'PERCH_STATE_DIR': state.path},
       listening: (_) async => false,
+      status: (_) async => null,
       control: (_, _) async => null,
     ).run();
     expect(autostart.load()!.setup.title, 'Perch host (test)');

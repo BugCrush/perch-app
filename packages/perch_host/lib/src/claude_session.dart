@@ -204,6 +204,10 @@ class ClaudeSession {
   }
 
   void _onExit(int code) {
+    for (final w in _controlWaits.values) {
+      if (!w.isCompleted) w.completeError(StateError('This session has ended'));
+    }
+    _controlWaits.clear();
     // Give stderr a moment to drain so the reason is complete.
     Future<void>.delayed(const Duration(milliseconds: 50), () {
       if (_state == SessionState.stopped) return;
@@ -221,6 +225,7 @@ class ClaudeSession {
   }
 
   void _onLine(String raw) {
+    if (_controlWaits.isNotEmpty && raw.contains('"control_response"')) _onControlResponse(raw);
     var parsed = parseClaudeLine(raw);
     switch (parsed) {
       case ParsedInit():
@@ -253,6 +258,10 @@ class ClaudeSession {
       case ParsedPrompt(:final prompt):
         _open.add(prompt);
         _set(_stateForPrompts());
+      case ParsedPromptCancelled(:final requestId):
+        final before = _open.length;
+        _open.removeWhere((p) => p.promptId == requestId);
+        if (_open.length != before && !_ended) _set(_stateForPrompts());
       case ParsedEvents(:final events):
         if (events.any((e) => e is TurnEnded)) {
           _open.clear();
@@ -331,14 +340,45 @@ class ClaudeSession {
     _set(_stateForPrompts());
   }
 
-  /// Switches the model for the next turns ([model] null: the default).
-  void setModel(String? model) {
+  /// Control requests Perch sent, waiting for Claude Code's `control_response`.
+  final _controlWaits = <String, Completer<Map<String, dynamic>>>{};
+
+  /// Switches the model for the next turns ([model] null: the default). Completes when
+  /// Claude Code says it did; throws a [StateError] with its error, or when it does not
+  /// answer within [timeout] or ends meanwhile.
+  Future<void> setModel(String? model, {Duration timeout = const Duration(seconds: 8)}) async {
     if (_ended || _process == null) throw StateError('This session has ended');
+    final id = newUuid();
+    final wait = _controlWaits[id] = Completer<Map<String, dynamic>>();
     _write({
       'type': 'control_request',
-      'request_id': newUuid(),
+      'request_id': id,
       'request': {'subtype': 'set_model', 'model': ?model},
     });
+    final Map<String, dynamic> response;
+    try {
+      response = await wait.future.timeout(timeout);
+    } on TimeoutException {
+      throw StateError('Claude Code did not answer the switch to ${model ?? 'your default'}: '
+          'check the session, or try again.');
+    } finally {
+      _controlWaits.remove(id);
+    }
+    if (response['subtype'] != 'success') {
+      final error = response['error'];
+      throw StateError('Claude Code did not switch the model: ${error is String && error.isNotEmpty ? error : 'it refused'}');
+    }
+  }
+
+  /// A `control_response` to one of Perch's own requests ([_controlWaits]).
+  void _onControlResponse(String raw) {
+    try {
+      final j = jsonDecode(raw);
+      if (j is! Map || j['type'] != 'control_response' || j['response'] is! Map) return;
+      final r = (j['response'] as Map).cast<String, dynamic>();
+      final wait = _controlWaits.remove(r['request_id']);
+      if (wait != null && !wait.isCompleted) wait.complete(r);
+    } catch (_) {}
   }
 
   /// Asks Claude to stop the current turn.

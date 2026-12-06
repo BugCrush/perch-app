@@ -198,7 +198,7 @@ class ReleaseNotesScanner {
   /// read now. A result that is not a check (the notes could not be read, or have no entry
   /// for [installed] yet) is not cached, so the next scan tries again.
   Future<ReleaseNotesFindings> scan({required String installed, required String newestChecked}) async {
-    final key = cacheKey(installed);
+    final key = cacheKey(installed, newestChecked: newestChecked);
     final cached = store.releaseNotes(key);
     if (cached != null && cached.checked) return cached;
     final String text;
@@ -218,12 +218,13 @@ class ReleaseNotesScanner {
     return f;
   }
 
-  /// The cache entry for [installed]: a changed keyword list reads the notes again.
-  static String cacheKey(String installed) {
+  /// The cache entry for [installed] read from after [newestChecked]: a changed keyword
+  /// list, or a newer version checked meanwhile, reads the notes again.
+  static String cacheKey(String installed, {required String newestChecked}) {
     var h = 0x811c9dc5; // FNV-1a over the phrases
     for (final unit in perchKeywords.map((k) => k.phrase).join('|').codeUnits) {
       h = ((h ^ unit) * 0x01000193) & 0xffffffff;
     }
-    return '$installed#${h.toRadixString(16)}';
+    return '$installed#${h.toRadixString(16)}@$newestChecked';
   }
 }

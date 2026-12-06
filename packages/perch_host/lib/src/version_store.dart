@@ -22,6 +22,25 @@ class SelfTestRecord {
   }
 }
 
+/// A drift Perch confirmed on a version (a screen seen twice, unreadable transcript lines,
+/// a failed self-test): kept so a restarted host still says what it saw.
+class DriftRecord {
+  final String reason;
+  final String evidence;
+  final int atMs;
+  const DriftRecord({required this.reason, required this.evidence, required this.atMs});
+
+  Map<String, dynamic> toJson() => {'reason': reason, 'evidence': evidence, 'atMs': atMs};
+
+  static DriftRecord? fromJson(Object? v) {
+    if (v is! Map || v['reason'] is! String) return null;
+    return DriftRecord(
+        reason: v['reason'] as String,
+        evidence: v['evidence'] is String ? v['evidence'] as String : '',
+        atMs: v['atMs'] is num ? (v['atMs'] as num).toInt() : 0);
+  }
+}
+
 class VersionStore {
   /// The state directory; null keeps everything in memory (tests, and when no state is wanted).
   final String? directory;
@@ -33,6 +52,12 @@ class VersionStore {
 
   /// Versions on which drift was seen: real use never promotes them.
   final Set<String> drifted = {};
+
+  /// Per drifted version, what was seen (versions drifted by older builds have none).
+  final Map<String, DriftRecord> driftDetails = {};
+
+  /// Drifted versions the phones were notified about (once each).
+  final Set<String> driftNotified = {};
 
   /// Per version, the [WorkingKinds] seen working.
   final Map<String, Set<String>> _working = {};
@@ -46,6 +71,23 @@ class VersionStore {
 
   /// Versions the self-test already ran for by itself (never twice).
   final Set<String> selfTestAutoTried = {};
+
+  /// Top-level keys of the file this build does not know (written by a newer build): kept
+  /// as they were when it saves, so a downgrade and an upgrade again lose nothing.
+  final Map<String, Object?> _unknown = {};
+
+  static const _known = {
+    'selfTestNewVersions',
+    'verified',
+    'drifted',
+    'driftDetails',
+    'driftNotified',
+    'seenWorking',
+    'releaseNotes',
+    'selfTests',
+    'lastSelfTestAtMs',
+    'selfTestAutoTried',
+  };
 
   VersionStore._(this.directory);
 
@@ -63,9 +105,20 @@ class VersionStore {
       if (!f.existsSync()) return s;
       final v = jsonDecode(f.readAsStringSync());
       if (v is! Map) return s;
+      v.forEach((k, x) {
+        if (k is String && !_known.contains(k)) s._unknown[k] = x;
+      });
       s.selfTestNewVersions = v['selfTestNewVersions'] == true;
       s.verified.addAll(_strings(v['verified']));
       s.drifted.addAll(_strings(v['drifted']));
+      s.driftNotified.addAll(_strings(v['driftNotified']));
+      final d = v['driftDetails'];
+      if (d is Map) {
+        d.forEach((k, r) {
+          final rec = DriftRecord.fromJson(r);
+          if (k is String && rec != null) s.driftDetails[k] = rec;
+        });
+      }
       final w = v['seenWorking'];
       if (w is Map) {
         w.forEach((k, kinds) {
@@ -104,9 +157,12 @@ class VersionStore {
     try {
       f.parent.createSync(recursive: true);
       f.writeAsStringSync(const JsonEncoder.withIndent('  ').convert({
+        ..._unknown,
         'selfTestNewVersions': selfTestNewVersions,
         'verified': (verified.toList()..sort()),
         'drifted': (drifted.toList()..sort()),
+        'driftDetails': {for (final e in driftDetails.entries) e.key: e.value.toJson()},
+        'driftNotified': (driftNotified.toList()..sort()),
         'seenWorking': {
           for (final e in _working.entries) e.key: (e.value.toList()..sort()),
         },

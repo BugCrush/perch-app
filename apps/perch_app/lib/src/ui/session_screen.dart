@@ -2,7 +2,9 @@
 // open card and the composer floating on glass at the bottom.
 import 'dart:async';
 
+import 'package:flutter/foundation.dart' show kIsWeb;
 import 'package:flutter/rendering.dart';
+import 'package:flutter/services.dart' show Clipboard, ClipboardData;
 import 'package:flutter/widgets.dart';
 import 'package:material_ui/material_ui.dart' show Icons, SelectionArea;
 import 'package:perch_protocol/perch_protocol.dart';
@@ -12,11 +14,14 @@ import '../connection/host_connection.dart';
 import '../time_format.dart';
 import 'cards/prompt_cards.dart';
 import 'cards/question_deck.dart';
+import 'cards/question_model.dart';
 import 'conversation.dart';
+import 'conversation_image.dart';
 import 'glass/dots.dart';
 import 'glass/mosaic.dart';
 import 'glass/widgets.dart';
 import 'labels.dart';
+import 'machine_screens.dart';
 import 'session_menu.dart';
 import 'session_row.dart' show prefsOf;
 import 'board_screen.dart' show openSessionBoard;
@@ -28,6 +33,16 @@ import 'sent_attachments.dart';
 
 /// Perch's own command (the host lists it with the session's commands).
 const perchCommandName = '/perch';
+
+/// Send pressed without a live connection: nothing is cleared.
+const notConnectedKeptText = 'Not connected. Your message is kept.';
+
+/// A card answered without a live connection: it stays usable.
+const notConnectedAnswerText = 'Not connected. Your answer was not sent.';
+
+/// How long a card this device answered may stay open before it can be answered again
+/// (the answer may have been lost on the way).
+const answerPatience = Duration(seconds: 30);
 
 /// One item of the rendered conversation: an event, or a subagent group.
 sealed class _Item {
@@ -115,6 +130,16 @@ class SessionScreen extends StatefulWidget {
 
   @override
   State<SessionScreen> createState() => _SessionScreenState();
+
+  static final List<_SessionScreenState> _open = [];
+
+  /// The screen of [sessionId] on [machineId] is the one in front.
+  static bool showing(String machineId, String sessionId) =>
+      _open.any((s) => s.mounted && s._inFront && s.conn.machine.id == machineId && s.widget.sessionId == sessionId);
+
+  /// Some open session screen holds work that closing it would lose (an attachment
+  /// uploading, a question deck half answered).
+  static bool get anyBusy => _open.any((s) => s.mounted && s._busy);
 }
 
 class _SessionScreenState extends State<SessionScreen> {
@@ -125,6 +150,7 @@ class _SessionScreenState extends State<SessionScreen> {
   /// The attachments of the message being written (uploading as soon as picked).
   late final AttachmentUploader _uploads;
   StreamSubscription<ErrorMessage>? _errors;
+  StreamSubscription<Welcome>? _welcomes;
   bool _stickToBottom = true;
 
   /// Scrolled up from the newest message: the go-to-bottom button shows.
@@ -142,6 +168,14 @@ class _SessionScreenState extends State<SessionScreen> {
   /// The last text sent to a terminal session, kept in case the host cannot type it
   /// (`cannotType`) or a take-over finds Claude busy (`sessionBusy`).
   String? _pendingText;
+
+  /// The requests this screen sent (messages, card answers, Stop, take-over): a newer host
+  /// names the request on its error, and this screen takes only errors for its own.
+  final Set<String> _refs = {};
+
+  /// A message that reached the terminal's input box and was not sent (kept on the phone,
+  /// shown above the composer, never put back into it).
+  String _unsent = '';
 
   HostConnection get conn => widget.connection;
 
@@ -237,17 +271,39 @@ class _SessionScreenState extends State<SessionScreen> {
     _text.value = TextEditingValue(text: text, selection: TextSelection.collapsed(offset: text.length));
   }
 
+  bool get _inFront => ModalRoute.of(context)?.isCurrent ?? false;
+
+  /// This screen's route (it closes when its machine is removed or paired again).
+  Route<dynamic>? _route;
+
+  @override
+  void didChangeDependencies() {
+    super.didChangeDependencies();
+    _route = MachineScreens.bind(context, conn);
+  }
+
+  bool get _busy => _uploads.uploading || _decks.values.any((d) => d.inProgress);
+
   @override
   void initState() {
     super.initState();
+    SessionScreen._open.add(this);
     // A message typed here earlier and not sent comes back (kept on the phone).
     _text.text = Drafts.get(conn.machine.id, widget.sessionId);
+    // And one that waits in the terminal's input box, not sent (shown, not in the composer).
+    _unsent = Drafts.unsent(conn.machine.id, widget.sessionId);
     _text.addListener(_onTyped);
-    _uploads = AttachmentUploader(conn)..addListener(_onUploads);
+    _uploads = AttachmentUploader(conn);
+    // Files uploaded for that message earlier come back with it.
+    for (final f in Drafts.files(conn.machine.id, widget.sessionId)) {
+      _uploads.restore(name: f.name, path: f.path, size: f.size, mime: f.mime, sessionId: widget.sessionId);
+    }
+    _uploads.addListener(_onUploads);
     _feed = conn.feed(widget.sessionId);
     // While this screen is open the host sends this device no notification for it.
     conn.focusSession(widget.sessionId);
     _feed.events.addListener(_onEvents);
+    _feed.openPrompts.addListener(_onPrompts);
     _scroll.addListener(() {
       if (!_scroll.hasClients) return;
       final p = _scroll.position;
@@ -259,14 +315,27 @@ class _SessionScreenState extends State<SessionScreen> {
       if (_feed.hasEarlier.value && p.pixels <= p.minScrollExtent + 500) conn.loadEarlier(widget.sessionId);
     });
     _errors = conn.errors.listen(_onError);
+    // A new connection: answers sent on the old one may be lost; cards they were for that
+    // come back open can be answered again.
+    _welcomes = conn.welcomes.listen((_) => _reopenAnswered());
     WidgetsBinding.instance.addPostFrameCallback((_) => _jumpToBottom());
   }
 
   @override
   void dispose() {
+    SessionScreen._open.remove(this);
+    MachineScreens.unbind(_route);
     _feed.events.removeListener(_onEvents);
+    _feed.openPrompts.removeListener(_onPrompts);
+    for (final d in _decks.values) {
+      d.dispose();
+    }
     conn.unfocusSession(widget.sessionId);
     _errors?.cancel();
+    _welcomes?.cancel();
+    for (final t in _patience.values) {
+      t.cancel();
+    }
     unawaited(Drafts.flush());
     _uploads.dispose();
     _text.dispose();
@@ -353,6 +422,11 @@ class _SessionScreenState extends State<SessionScreen> {
 
   Future<void> _onError(ErrorMessage e) async {
     if (!mounted) return;
+    // An error that names a request answers that request only: another screen's, a task
+    // run's or a rename's typing error is not about this conversation's message. An older
+    // host names none: its errors are taken as before.
+    final ref = e.ref;
+    if (ref != null && !_refs.remove(ref)) return;
     final where = machineTitle(conn);
     switch (e.code) {
       case ErrorCodes.cannotType:
@@ -364,10 +438,12 @@ class _SessionScreenState extends State<SessionScreen> {
             body: 'Continue this session on your phone? It will close in the terminal on $where. '
                 'Run claude --resume there to take it back.',
             yes: 'Continue');
-        if (ok) {
+        if (ok && _online()) {
           _pendingText = text;
-          conn.takeOver(widget.sessionId);
-          conn.send(widget.sessionId, text);
+          _refs.add(conn.takeOver(widget.sessionId));
+          _refs.add(conn.send(widget.sessionId, text));
+        } else {
+          _giveBack(text);
         }
       case ErrorCodes.sessionBusy:
         final text = _pendingText;
@@ -377,21 +453,36 @@ class _SessionScreenState extends State<SessionScreen> {
             title: 'Claude is busy',
             body: 'Claude is still working in the terminal. Stop it and continue here?',
             yes: 'Stop and continue');
-        if (ok) {
-          conn.takeOver(widget.sessionId, force: true);
-          conn.send(widget.sessionId, text);
+        if (ok && _online()) {
+          _refs.add(conn.takeOver(widget.sessionId, force: true));
+          _refs.add(conn.send(widget.sessionId, text));
+        } else {
+          _giveBack(text);
         }
       case ErrorCodes.terminalDialog:
         // Nothing was typed: one of Claude Code's own questions is on the screen. The text
         // goes back into the composer to send again once it is answered.
         final text = _pendingText;
         _pendingText = null;
-        if (text != null && _text.text.trim().isEmpty) _text.text = text;
-        say(context, 'Claude Code is asking something in the terminal on $where. Answer it there, then send again.');
+        if (text != null) _giveBack(text);
+        say(
+            context,
+            e.message.startsWith('Someone is typing')
+                ? 'Someone is typing in the terminal on $where. Send again once that is sent or cleared.'
+                : 'Claude Code is asking something in the terminal on $where. Answer it there, then send again.');
+      case ErrorCodes.typedNotSent:
+        // The text is in the terminal's input box, not sent: giving it back would invite
+        // typing it twice. It is kept on the phone and shown, to see or copy; the host
+        // says what to do at the terminal.
+        final text = _pendingText;
+        _pendingText = null;
+        if (text != null) _keepUnsent(text);
+        say(context, e.message.replaceAll('on this machine', 'on $where'));
       case ErrorCodes.cannotAnswerInTerminal:
         // The card stays; it is shown afresh so it can be used again.
         say(context, 'Answer this one in the terminal on $where');
-        if (mounted) setState(() => _cardAttempt++);
+        final id = _answeredPromptId;
+        if (id != null) _reopen(id);
       case ErrorCodes.promptAlreadyAnswered:
         say(context, 'Already answered on another device');
         final id = _answeredPromptId;
@@ -400,6 +491,79 @@ class _SessionScreenState extends State<SessionScreen> {
       default:
         say(context, e.message);
     }
+  }
+
+  void _keepUnsent(String text) {
+    Drafts.setUnsent(conn.machine.id, widget.sessionId, text);
+    if (mounted) setState(() => _unsent = text);
+  }
+
+  void _dismissUnsent() {
+    Drafts.setUnsent(conn.machine.id, widget.sessionId, '');
+    setState(() => _unsent = '');
+  }
+
+  /// The message that waits in the terminal's input box, not sent: shown above the
+  /// composer with Copy and a close button.
+  Widget _unsentStrip() => Padding(
+        padding: const EdgeInsets.only(bottom: 10),
+        child: Frost(
+          key: const ValueKey('unsent'),
+          tone: G.deep,
+          tint: 0.86,
+          rim: true,
+          radius: 20,
+          padding: const EdgeInsets.fromLTRB(16, 10, 8, 10),
+          child: Row(crossAxisAlignment: CrossAxisAlignment.start, children: [
+            Expanded(
+              child: Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
+                Text('In the terminal on ${machineTitle(conn)}, not sent',
+                    style: gSans(12, FontWeight.w600, color: G.muted)),
+                const SizedBox(height: 4),
+                Text(_unsent, style: gSans(14, FontWeight.w500, color: G.text), maxLines: 3, overflow: TextOverflow.ellipsis),
+              ]),
+            ),
+            ClickDetector(
+              key: const ValueKey('unsent-copy'),
+              behavior: HitTestBehavior.opaque,
+              onTap: () {
+                unawaited(Clipboard.setData(ClipboardData(text: _unsent)));
+                say(context, 'Copied');
+              },
+              child: Semantics(
+                button: true,
+                label: 'Copy',
+                excludeSemantics: true,
+                child: Padding(padding: const EdgeInsets.all(8), child: Icon(Icons.copy_rounded, size: 18, color: G.muted)),
+              ),
+            ),
+            ClickDetector(
+              key: const ValueKey('unsent-dismiss'),
+              behavior: HitTestBehavior.opaque,
+              onTap: _dismissUnsent,
+              child: Semantics(
+                button: true,
+                label: 'Dismiss',
+                excludeSemantics: true,
+                child: Padding(padding: const EdgeInsets.all(8), child: Icon(Icons.close_rounded, size: 18, color: G.muted)),
+              ),
+            ),
+          ]),
+        ),
+      );
+
+  /// A message that did not go out goes back into the composer (unless something new was
+  /// typed meanwhile).
+  void _giveBack(String text) {
+    if (!mounted || _text.text.trim().isNotEmpty) return;
+    _text.text = text;
+  }
+
+  /// Whether there is a live connection; says so when there is not.
+  bool _online() {
+    if (conn.link.value == LinkState.online) return true;
+    if (mounted) say(context, notConnectedKeptText);
+    return false;
   }
 
   /// `/perch`: the board for this session's project, in the app.
@@ -416,7 +580,23 @@ class _SessionScreenState extends State<SessionScreen> {
   }
 
   void _onUploads() {
+    // The finished ones are kept with the draft (sending clears them).
+    Drafts.setFiles(conn.machine.id, widget.sessionId, [
+      for (final a in _uploads.items)
+        if (a.state == AttachmentState.done && a.path != null) (name: a.name, path: a.path!, size: a.size, mime: a.mime)
+    ]);
     if (mounted) setState(() {});
+  }
+
+  /// Back while a file uploads: leaving cancels it, so it is asked first.
+  Future<void> _leaveWhileUploading() async {
+    if (!await confirmDanger(context,
+        title: 'Leave while a file uploads?',
+        lost: 'The files still uploading are cancelled. Finished ones stay with your message.',
+        yes: 'Leave')) {
+      return;
+    }
+    if (mounted) Navigator.of(context).pop();
   }
 
   /// Picks a photo or a file and starts uploading it into the session's folder.
@@ -439,16 +619,18 @@ class _SessionScreenState extends State<SessionScreen> {
       _openPerch();
       return;
     }
+    // Without a live channel the message would go nowhere: it stays in the composer.
+    if (!_online()) return;
     final text = withAttachments(typed, paths);
     for (final a in _uploads.items) {
       final path = a.path;
-      if (a.state == AttachmentState.done && path != null && a.isImage) {
+      if (a.state == AttachmentState.done && path != null && a.isImage && a.bytes.isNotEmpty) {
         SentAttachmentCache.put(conn.machine.id, _session?.cwd ?? '', path, a.bytes);
       }
     }
     // A terminal session gets the message typed into it; keep it in case that fails.
     _pendingText = _session?.origin == SessionOrigin.external ? text : null;
-    conn.send(widget.sessionId, text);
+    _refs.add(conn.send(widget.sessionId, text));
     _uploads.clear();
     _text.clear();
     _stickToBottom = true;
@@ -465,30 +647,103 @@ class _SessionScreenState extends State<SessionScreen> {
         yes: 'Stop')) {
       return;
     }
-    conn.interrupt(widget.sessionId);
+    _refs.add(conn.interrupt(widget.sessionId));
   }
 
-  void _continueOnPhone() {
-    conn.takeOver(widget.sessionId, force: true);
-    conn.send(widget.sessionId, 'please continue');
+  /// Takes the session over from the terminal (which closes it there), after a
+  /// confirmation.
+  Future<void> _continueOnPhone() async {
+    final name = _session?.name ?? '';
+    if (!await confirmDanger(context,
+        title: 'Continue ${name.isEmpty ? 'this session' : name} on your phone?',
+        lost: 'The session closes in the terminal on ${machineTitle(conn)}. '
+            'Run claude --resume there to take it back.',
+        yes: 'Continue on phone')) {
+      return;
+    }
+    if (!mounted || !_online()) return;
+    _refs.add(conn.takeOver(widget.sessionId, force: true));
+    _refs.add(conn.send(widget.sessionId, 'please continue'));
   }
 
   /// The prompt this device answered last (to drop its card if another device was first).
   String? _answeredPromptId;
 
-  /// Bumped when the host could not answer in the terminal, to rebuild the card enabled.
-  int _cardAttempt = 0;
+  /// Per prompt: bumped to build its card afresh, usable again (the host could not use the
+  /// answer, or it may have been lost).
+  final Map<String, int> _cardAttempts = {};
 
-  void _answer(PromptRequest p, PromptAnswer a) {
+  /// Prompts this device answered that the host has not closed yet, each with a timer that
+  /// makes its card usable again if the host never does.
+  final Map<String, Timer> _patience = {};
+
+  /// Sends an answer; false (the card stays usable) when there is no live connection.
+  bool _answer(PromptRequest p, PromptAnswer a) {
+    if (conn.link.value != LinkState.online) {
+      say(context, notConnectedAnswerText);
+      return false;
+    }
     _answeredPromptId = p.promptId;
-    conn.answer(widget.sessionId, p.promptId, a);
+    _patience.remove(p.promptId)?.cancel();
+    _patience[p.promptId] = Timer(answerPatience, () {
+      _patience.remove(p.promptId);
+      if (!mounted || !_isOpen(p.promptId)) return;
+      _reopen(p.promptId);
+      say(context, 'No answer from ${machineTitle(conn)} yet. You can answer again.');
+    });
+    _refs.add(conn.answer(widget.sessionId, p.promptId, a));
+    return true;
+  }
+
+  bool _isOpen(String promptId) => _feed.openPrompts.value.any((x) => x.promptId == promptId);
+
+  /// The answers chosen on each open question deck, kept here so a newer card (shown in
+  /// its place for a while) or a rebuilt card does not lose them.
+  final Map<String, QuestionModel> _decks = {};
+
+  /// Cards this screen showed (to say so when one closes without this device's answer).
+  final Set<String> _shownCards = {};
+
+  /// Prompts closed: their decks and timers go; a card shown here that this device did not
+  /// answer was answered elsewhere (the terminal, another device).
+  void _onPrompts() {
+    final open = {for (final p in _feed.openPrompts.value) p.promptId};
+    final closedElsewhere = [
+      for (final id in _shownCards)
+        if (!open.contains(id) && !_patience.containsKey(id) && id != _answeredPromptId) id
+    ];
+    _shownCards.removeWhere((id) => !open.contains(id));
+    if (closedElsewhere.isNotEmpty && mounted) say(context, 'Answered elsewhere');
+    for (final id in [..._decks.keys]) {
+      if (!open.contains(id)) _decks.remove(id)!.dispose();
+    }
+    for (final id in [..._patience.keys]) {
+      if (!open.contains(id)) _patience.remove(id)!.cancel();
+    }
+  }
+
+  /// Builds [promptId]'s card afresh, usable again.
+  void _reopen(String promptId) {
+    _patience.remove(promptId)?.cancel();
+    _decks[promptId]?.reopen();
+    if (!mounted) return;
+    setState(() => _cardAttempts[promptId] = (_cardAttempts[promptId] ?? 0) + 1);
+  }
+
+  /// After a reconnect: every card this device answered can be answered again (those the
+  /// host did get are closed by the prompts it sends next).
+  void _reopenAnswered() {
+    for (final id in [..._patience.keys]) {
+      _reopen(id);
+    }
   }
 
   /// The card for the newest open prompt, chosen by its kind.
   Widget? _promptCard(List<PromptRequest> prompts) {
     if (prompts.isEmpty) return null;
     final p = prompts.last;
-    final key = ValueKey('${p.promptId}#$_cardAttempt');
+    _shownCards.add(p.promptId);
+    final key = ValueKey('${p.promptId}#${_cardAttempts[p.promptId] ?? 0}');
     if (!conn.canControl) {
       // A watch-only device sees the card but cannot answer it.
       return Column(crossAxisAlignment: CrossAxisAlignment.stretch, children: [
@@ -504,7 +759,11 @@ class _SessionScreenState extends State<SessionScreen> {
 
   Widget _cardFor(PromptRequest p, Key key) {
     return switch (p.kind) {
-      PromptKind.question => QuestionDeck(key: key, prompt: p, onSubmit: (a) => _answer(p, a)),
+      PromptKind.question => QuestionDeck(
+          key: key,
+          prompt: p,
+          model: _decks.putIfAbsent(p.promptId, () => QuestionModel(p.input)),
+          onSubmit: (a) => _answer(p, a)),
       PromptKind.permission when p.toolName == trustFolderTool =>
         TrustCard(key: key, prompt: p, onAnswer: (a) => _answer(p, a)),
       PromptKind.permission => PermissionCard(key: key, prompt: p, onAnswer: (a) => _answer(p, a)),
@@ -529,6 +788,21 @@ class _SessionScreenState extends State<SessionScreen> {
             ],
           ),
       };
+
+  /// Share as image: every item this screen has loaded, drawn as on screen.
+  void _shareAsImage() {
+    final s = _session;
+    final layout = _layout(_feed.events.value);
+    shareConversationAsImage(
+      context,
+      ConversationShot(
+        title: s == null || s.name.isEmpty ? 'Session' : s.name,
+        machine: machineTitle(conn),
+        date: formatIstFull(widget.clock()),
+        items: [for (final it in layout.items) _tile(it, layout.results)],
+      ),
+    );
+  }
 
   /// The keyboard's height plus the composer's lift at the last build.
   double _keyboard = 0;
@@ -562,7 +836,12 @@ class _SessionScreenState extends State<SessionScreen> {
                 state == SessionState.waitingPermission ||
                 state == SessionState.waitingPlan);
         const gap = 16.0;
-        return GlassScaffold(
+        return PopScope(
+          canPop: !_uploads.uploading,
+          onPopInvokedWithResult: (didPop, _) {
+            if (!didPop) _leaveWhileUploading();
+          },
+          child: GlassScaffold(
           bleedTop: true,
           background: ColoredBox(color: G.panel),
           // Measured inside the scaffold, which already shrinks above the keyboard: the bar
@@ -664,7 +943,8 @@ class _SessionScreenState extends State<SessionScreen> {
                           const Icon(Icons.terminal_rounded, size: 18, color: G.glow),
                           const SizedBox(width: 10),
                           Expanded(child: Text('Waiting for you in the terminal', style: gSans(14, FontWeight.w700))),
-                          GlassButton(label: 'Continue on phone', compact: true, onTap: _continueOnPhone),
+                          if (conn.canControl)
+                            GlassButton(label: 'Continue on phone', compact: true, onTap: _continueOnPhone),
                         ]),
                       ),
                     ),
@@ -717,6 +997,7 @@ class _SessionScreenState extends State<SessionScreen> {
             ),
           ]);
           }),
+        ),
         );
       },
     );
@@ -769,7 +1050,9 @@ class _SessionScreenState extends State<SessionScreen> {
                         prefs: prefsOf(context),
                         onDeleted: () {
                           if (mounted) Navigator.of(context).maybePop();
-                        }),
+                        },
+                        // The board page in a browser has no share panel for files.
+                        onShareImage: kIsWeb ? null : _shareAsImage),
               ),
             ),
             Positioned(
@@ -933,9 +1216,11 @@ class _SessionScreenState extends State<SessionScreen> {
       builder: (context, _) {
         final watch = !conn.canControl;
         final row = _composerRow(working, ended, watch: watch);
-        if (_uploads.items.isEmpty) return row;
+        if (_uploads.items.isEmpty && _unsent.isEmpty) return row;
         return Column(mainAxisSize: MainAxisSize.min, crossAxisAlignment: CrossAxisAlignment.stretch, children: [
-          AttachmentChips(
+          if (_unsent.isNotEmpty) _unsentStrip(),
+          if (_uploads.items.isNotEmpty)
+            AttachmentChips(
               items: _uploads.items,
               viaRelay: conn.route.value == LinkRoute.relay,
               onRetry: _uploads.retry,

@@ -68,4 +68,38 @@ void main() {
     expect(back.title, '');
     expect(back.isWithdraw, isTrue);
   });
+
+  test('the ids a moved session had before round-trip, and a note says it is muted by any of them', () {
+    const moved = PushNote(
+      body: 'Fix login: finished',
+      machineId: 'machine-1',
+      sessionId: 'pid:42',
+      kind: PushKinds.finished,
+      formerIds: {
+        'pid:42': ['session-1']
+      },
+    );
+    final back = openPush(secret, 'machine-1', sealPush(secret, 'machine-1', moved))!;
+    expect(back.formerIds, {
+      'pid:42': ['session-1']
+    });
+    expect(back.toJson(), moved.toJson());
+    expect(note.toJson().containsKey('formerIds'), isFalse);
+    expect(back.isMuted((s) => s == 'session-1'), isTrue);
+    expect(back.isMuted((s) => s == 'pid:42'), isTrue);
+    expect(back.isMuted((s) => false), isFalse);
+
+    // Machine-wide: muted only when every session it names is, by any of its ids.
+    const back2 = PushNote(
+      machineId: 'machine-1',
+      sessionId: 'usage',
+      kind: PushKinds.usageBack,
+      sessionIds: ['pid:42', 'session-2'],
+      formerIds: {
+        'pid:42': ['session-1']
+      },
+    );
+    expect(back2.isMuted((s) => s == 'session-1'), isFalse);
+    expect(back2.isMuted((s) => s == 'session-1' || s == 'session-2'), isTrue);
+  });
 }

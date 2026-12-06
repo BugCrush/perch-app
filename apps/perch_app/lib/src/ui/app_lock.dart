@@ -36,6 +36,31 @@ abstract final class AppLock {
   /// True while the lock covers the app (a notification tap waits for it to open).
   static final locked = ValueNotifier(false);
 
+  /// When the app went to the background (null: it is in front, or came back unlocked).
+  static DateTime? backgroundAt;
+
+  /// True while a check of the phone's screen lock shows for something else than the lock
+  /// (removing a machine or a device): the app passes through the background states for
+  /// it, which must not count as time away.
+  static bool checking = false;
+
+  /// Whether the phone has a check Perch can ask for, as last read (the lock keeps it).
+  static bool available = false;
+
+  /// The lock should cover the app now: on, a check to ask for, and long enough away.
+  static bool get due {
+    final since = backgroundAt;
+    return enabled.value && available && since != null && clock().difference(since) >= after.value.duration;
+  }
+
+  /// Locks at once when the lock is due (anything that opens a screen asks this first:
+  /// a link or a notification tap can arrive before the app is back in front). True while
+  /// locked.
+  static bool engageIfDue() {
+    if (!locked.value && due) locked.value = true;
+    return locked.value;
+  }
+
   /// The clock the lock measures time in the background with (tests replace it).
   static DateTime Function() clock = DateTime.now;
   static Future<void>? _loading;
@@ -73,6 +98,8 @@ abstract final class AppLock {
     enabled.value = true;
     after.value = LockAfter.fiveMinutes;
     locked.value = false;
+    backgroundAt = null;
+    available = false;
     clock = DateTime.now;
   }
 }
@@ -85,8 +112,8 @@ abstract interface class Authenticator {
   /// Reads [available] again (the owner may have set a screen lock meanwhile).
   Future<void> refresh();
 
-  /// Asks the owner; true when they passed.
-  Future<bool> authenticate();
+  /// Asks the owner, naming [reason]; true when they passed.
+  Future<bool> authenticate({String reason = 'Unlock Perch'});
 }
 
 /// No check at all (tests, the board page).
@@ -97,7 +124,7 @@ class NoAuthenticator implements Authenticator {
   @override
   Future<void> refresh() async {}
   @override
-  Future<bool> authenticate() async => true;
+  Future<bool> authenticate({String reason = 'Unlock Perch'}) async => true;
 }
 
 /// The real check through local_auth: biometrics with the phone's PIN as the fallback.
@@ -118,9 +145,9 @@ class DeviceAuthenticator implements Authenticator {
   }
 
   @override
-  Future<bool> authenticate() async {
+  Future<bool> authenticate({String reason = 'Unlock Perch'}) async {
     try {
-      return await _auth.authenticate(localizedReason: 'Unlock Perch', persistAcrossBackgrounding: true);
+      return await _auth.authenticate(localizedReason: reason, persistAcrossBackgrounding: true);
     } on LocalAuthException catch (e) {
       if (e.code == LocalAuthExceptionCode.noCredentialsSet) {
         // No screen lock after all: never lock.
@@ -137,6 +164,23 @@ class DeviceAuthenticator implements Authenticator {
 /// The check the app uses (set in main(); none in tests and on the board page).
 final authenticatorProvider = Provider<Authenticator>((ref) => const NoAuthenticator());
 
+/// Asks for the phone's screen lock (fingerprint, face, or its PIN) before something that
+/// cannot be undone from the phone, such as removing a machine or a device, whether or not
+/// the app lock is on. True when the owner passed it, or when the phone has no screen lock
+/// to ask for (nothing to check against: the confirmation alone counts).
+Future<bool> confirmWithScreenLock(BuildContext context, String reason) async {
+  final auth = ProviderScope.containerOf(context, listen: false).read(authenticatorProvider);
+  AppLock.checking = true;
+  try {
+    await auth.refresh();
+    if (!auth.available) return true;
+    return await auth.authenticate(reason: reason);
+  } finally {
+    AppLock.checking = false;
+    AppLock.backgroundAt = null;
+  }
+}
+
 /// Covers the app while it is locked; asks for the phone's check when it shows.
 class LockGate extends ConsumerStatefulWidget {
   final Widget child;
@@ -149,7 +193,6 @@ class LockGate extends ConsumerStatefulWidget {
 class _LockGateState extends ConsumerState<LockGate> {
   late final AppLifecycleListener _lifecycle;
   late final Authenticator _auth = ref.read(authenticatorProvider);
-  DateTime? _backgroundAt;
   bool _asking = false;
 
   bool get _wanted => AppLock.enabled.value && _auth.available;
@@ -157,8 +200,11 @@ class _LockGateState extends ConsumerState<LockGate> {
   @override
   void initState() {
     super.initState();
+    AppLock.available = _auth.available;
+    AppLock.backgroundAt = null;
     AppLock.locked.value = _wanted; // a cold start
     AppLock.enabled.addListener(_settingChanged);
+    AppLock.locked.addListener(_lockedChanged);
     _lifecycle = AppLifecycleListener(onStateChange: _onLifecycle);
     if (AppLock.locked.value) WidgetsBinding.instance.addPostFrameCallback((_) => _ask());
   }
@@ -166,6 +212,7 @@ class _LockGateState extends ConsumerState<LockGate> {
   @override
   void dispose() {
     AppLock.enabled.removeListener(_settingChanged);
+    AppLock.locked.removeListener(_lockedChanged);
     _lifecycle.dispose();
     super.dispose();
   }
@@ -174,19 +221,42 @@ class _LockGateState extends ConsumerState<LockGate> {
     if (!AppLock.enabled.value && AppLock.locked.value) _open();
   }
 
+  /// Locked from outside (a link or a tap found the lock due): asks once the app is in
+  /// front.
+  void _lockedChanged() {
+    if (!AppLock.locked.value || _asking) return;
+    if (WidgetsBinding.instance.lifecycleState == AppLifecycleState.resumed) {
+      WidgetsBinding.instance.addPostFrameCallback((_) => _ask());
+    }
+  }
+
   Future<void> _onLifecycle(AppLifecycleState s) async {
-    if (_asking) return; // the check's own dialog moves the app through these states
+    // The check's own dialog (or one asked for a removal) moves the app through these states.
+    if (_asking || AppLock.checking) return;
     if (s == AppLifecycleState.hidden || s == AppLifecycleState.paused) {
-      _backgroundAt ??= AppLock.clock();
+      AppLock.backgroundAt ??= AppLock.clock();
       return;
     }
+    final since = AppLock.backgroundAt;
+    if (since == null) return; // in front all along (or going to the background)
+    // On the way back: covered at once, with what the phone said last time, before any
+    // frame of the app or anything else (a link, a tap) gets in.
+    AppLock.engageIfDue();
     if (s != AppLifecycleState.resumed) return;
-    final since = _backgroundAt;
-    _backgroundAt = null;
-    if (since == null || AppLock.locked.value) return;
+    AppLock.backgroundAt = null;
     await _auth.refresh();
-    if (!mounted || !_wanted) return;
-    if (AppLock.clock().difference(since) >= AppLock.after.value.duration) {
+    if (!mounted) return;
+    AppLock.available = _auth.available;
+    if (AppLock.locked.value) {
+      if (!_wanted) {
+        _open(); // the phone has no screen lock any more
+      } else {
+        unawaited(_ask());
+      }
+      return;
+    }
+    // A screen lock set while Perch was away.
+    if (_wanted && AppLock.clock().difference(since) >= AppLock.after.value.duration) {
       setState(() => AppLock.locked.value = true);
       unawaited(_ask());
     }
@@ -194,6 +264,7 @@ class _LockGateState extends ConsumerState<LockGate> {
 
   void _open() {
     if (!mounted) return;
+    AppLock.backgroundAt = null; // before anything waiting for the unlock looks
     setState(() => AppLock.locked.value = false);
   }
 
@@ -202,10 +273,11 @@ class _LockGateState extends ConsumerState<LockGate> {
     _asking = true;
     try {
       final ok = await _auth.authenticate();
+      AppLock.available = _auth.available;
       if (ok || !_auth.available) _open();
     } finally {
       _asking = false;
-      _backgroundAt = null;
+      AppLock.backgroundAt = null;
     }
   }
 

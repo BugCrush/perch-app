@@ -34,6 +34,30 @@ DateTime nextUtcDay(DateTime t) {
   return DateTime.utc(u.year, u.month, u.day + 1);
 }
 
+/// When to try the relay again after its daily limit. The host's clock decides when the
+/// relay's day starts: a host clock running fast tries before the relay's 00:00 UTC and is
+/// refused again. A refusal within [grace] of a new-day try is therefore taken for that, and
+/// the host tries every [recheck] instead of waiting another whole day.
+class DailyLimitWait {
+  final Duration recheck;
+  final Duration grace;
+  DateTime? _newDayTry;
+
+  DailyLimitWait({this.recheck = const Duration(minutes: 5), this.grace = const Duration(hours: 3)});
+
+  /// Refused for the day at [now]: until when to wait.
+  DateTime refused(DateTime now) {
+    final t = _newDayTry;
+    if (t != null && now.difference(t) < grace) return now.add(recheck);
+    _newDayTry = null;
+    return nextUtcDay(now);
+  }
+
+  /// The wait ended at [now] and the host tries again (the first try of a new day starts
+  /// the grace).
+  void trying(DateTime now) => _newDayTry ??= now;
+}
+
 const relayLimitLine =
     'The relay\'s daily limit for this board is reached; the board keeps working here and syncs again after 05:30 IST.';
 
@@ -68,6 +92,7 @@ class HostBoardRelay {
   bool _again = false;
   bool _disposed = false;
   DateTime? _limitedUntil;
+  final _wait = DailyLimitWait();
   final Map<String, String> _logged = {}; // what -> UTC day it was logged
 
   void start() {
@@ -124,13 +149,14 @@ class HostBoardRelay {
     if (_disposed || url == null || id == null || key == null) return;
     final until = _limitedUntil;
     if (until != null && _now().isBefore(until)) return;
+    if (until != null) _wait.trying(_now());
     _limitedUntil = null;
     try {
       // Boards left behind by a rotation: their last records first (pull only).
       final old = [...state.oldBoards];
       for (final o in old) {
         final k = base64UrlDecodeNoPad(o.key);
-        if (k == null) continue;
+        if (k == null || !o.pull) continue;
         try {
           final res = await BoardRelaySync(relayUrl: url, boardId: o.boardId, boardKey: k, http: http)
               .syncOnce(board.board, clock: board.clock, push: false);
@@ -142,7 +168,7 @@ class HostBoardRelay {
       final res = await _for(url, id, key).syncOnce(board.board, clock: board.clock);
       if (res.changed.isNotEmpty) board.announce(res.changed, from: from);
       if (res.limited) {
-        _limitedUntil = nextUtcDay(_now());
+        _limitedUntil = _wait.refused(_now());
         _logOnce('limit', relayLimitLine);
         return;
       }

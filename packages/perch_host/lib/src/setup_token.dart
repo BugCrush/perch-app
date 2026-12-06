@@ -176,31 +176,55 @@ class WindowsSetupTokenConsole implements SetupTokenConsole {
   final ClaudeLauncher launcher;
   final bool visible;
   final TerminalConsole console;
-  WindowsSetupTokenConsole({required this.launcher, required this.visible, required this.console});
+  final SetupProcessRunner _run;
+  final Future<void> Function(int pid) _kill;
+  WindowsSetupTokenConsole(
+      {required this.launcher,
+      required this.visible,
+      required this.console,
+      SetupProcessRunner? run,
+      Future<void> Function(int pid)? kill})
+      : _run = run ?? _processRun,
+        _kill = kill ?? killProcessTree;
 
   int? _cmdPid;
+
+  /// The console window's own process (conhost): killing its tree closes the window and
+  /// everything in it.
+  int? _conhostPid;
+
+  /// Prints the conhost's pid, then (once found, looked for up to about 5 s) its cmd.exe
+  /// child's.
+  static const _startScript = r"$p = Start-Process conhost.exe HIDDEN-PassThru -ArgumentList 'cmd.exe /k %PERCH_SETUP_COMMAND%'; "
+      r"$c = $null; "
+      r"for ($i = 0; $i -lt 25 -and -not $c; $i++) { Start-Sleep -Milliseconds 200; "
+      r"$c = (Get-CimInstance Win32_Process -Filter ('ParentProcessId=' + $p.Id) | Where-Object Name -eq 'cmd.exe' | Select-Object -First 1).ProcessId }; "
+      r"[Console]::Out.Write(([string]$p.Id + ' ' + [string]$c).Trim())";
 
   @override
   Future<void> start() async {
     final env = setupTokenEnvironment(launcher, visible: visible)
       ..['PERCH_SETUP_COMMAND'] =
           'mode con: cols=200 lines=60 & ${terminalCommandLine(launcher.executable, [...launcher.leadingArgs, 'setup-token'])}';
-    final hidden = visible ? '' : '-WindowStyle Hidden ';
-    final r = await Process.run(
+    final r = await _run(
         'powershell.exe',
         [
           '-NoProfile',
           '-NonInteractive',
           '-Command',
-          "\$p = Start-Process conhost.exe $hidden-PassThru -ArgumentList 'cmd.exe /k %PERCH_SETUP_COMMAND%'; "
-              r"Start-Sleep -Milliseconds 700; "
-              r"(Get-CimInstance Win32_Process -Filter ('ParentProcessId=' + $p.Id) | Where-Object Name -eq 'cmd.exe' | Select-Object -First 1).ProcessId"
+          _startScript.replaceFirst('HIDDEN', visible ? '' : '-WindowStyle Hidden '),
         ],
-        environment: env,
-        includeParentEnvironment: false);
-    final pid = int.tryParse('${r.stdout}'.trim());
-    if (pid == null) throw StateError('Could not open a console for claude setup-token.');
-    _cmdPid = pid;
+        environment: env);
+    final pids = '${r.stdout}'.trim().split(RegExp(r'\s+')).map(int.tryParse).toList();
+    final conhost = pids.isNotEmpty ? pids[0] : null;
+    final cmd = pids.length > 1 ? pids[1] : null;
+    if (cmd == null) {
+      // A console Perch cannot read: it must not run on, hidden, with setup-token in it.
+      if (conhost != null) await _kill(conhost);
+      throw StateError('Could not open a console for claude setup-token.');
+    }
+    _conhostPid = conhost;
+    _cmdPid = cmd;
   }
 
   @override
@@ -214,41 +238,124 @@ class WindowsSetupTokenConsole implements SetupTokenConsole {
 
   @override
   Future<void> close() async {
-    final pid = _cmdPid;
+    final pid = _cmdPid, conhost = _conhostPid;
     _cmdPid = null;
-    if (pid != null) await killProcessTree(pid);
+    _conhostPid = null;
+    if (pid != null) await _kill(pid);
+    if (conhost != null) await _kill(conhost);
   }
 }
+
+/// Runs a process (as [Process.run], with only [environment] when given).
+typedef SetupProcessRunner = Future<ProcessResult> Function(String executable, List<String> args,
+    {Map<String, String>? environment});
+
+Future<ProcessResult> _processRun(String executable, List<String> args, {Map<String, String>? environment}) =>
+    Process.run(executable, args, environment: environment, includeParentEnvironment: environment == null);
+
+/// The title of the Terminal.app window "Sign in at the machine" opens (how Perch knows the
+/// window is its own when it closes it).
+const macSignInWindowTitle = 'Perch sign-in';
+
+/// AppleScript: a new Terminal.app window running `item 1`, titled `item 2`; prints its tty.
+const macSignInOpenScript = r'''
+on run argv
+  tell application "Terminal"
+    set t to do script (item 1 of argv)
+    try
+      set custom title of t to (item 2 of argv)
+    end try
+    return tty of t
+  end tell
+end run
+''';
+
+/// AppleScript: the sign-in window on tty `item 1` titled `item 2` (one tab only), if any.
+/// Still running: "busy". A shell left at its prompt (the owner pressed Ctrl-C): the screen
+/// and scrollback wiped and the shell ended ("exiting"). Ended: closed ("closed"). Terminal
+/// ignores `close` while a shell runs. "none": no such window.
+const macSignInCloseScript = r'''
+on run argv
+  set theTty to item 1 of argv
+  set theTitle to item 2 of argv
+  tell application "Terminal"
+    repeat with i from 1 to (count of windows)
+      try
+        set w to window i
+        if (count of tabs of w) is 1 and (tty of tab 1 of w) is theTty and (custom title of tab 1 of w) is theTitle then
+          if busy of tab 1 of w then return "busy"
+          if (count of processes of tab 1 of w) > 0 then
+            do script "clear; printf '\\033[3J'; exit" in tab 1 of w
+            return "exiting"
+          end if
+          close w
+          return "closed"
+        end if
+      end try
+    end repeat
+  end tell
+  return "none"
+end run
+''';
 
 /// macOS and Linux: `script` gives `setup-token` a terminal and records what it shows in
 /// a log file (owner-only, deleted on close). Hidden: the host runs `script` itself and
 /// types into its stdin. Visible (macOS): a Terminal.app window runs it; the owner types.
-/// NOT YET CHECKED ON A MAC (docs/mac-parity-checklist.md, Accounts).
+/// The visible window is titled [macSignInWindowTitle] and remembered by its tty; when the
+/// sign-in ends Perch stops setup-token there, the window's shell wipes the screen and its
+/// scrollback (the token was on it) and exits, and Perch closes the window.
 class ScriptSetupTokenConsole implements SetupTokenConsole {
   final ClaudeLauncher launcher;
   final bool visible;
   final String runDir;
-  ScriptSetupTokenConsole({required this.launcher, required this.visible, required this.runDir});
+  final SetupProcessRunner _run;
+
+  /// macOS (the visible case is a Terminal.app window).
+  final bool mac;
+
+  /// How long to wait between looks at a window that is still ending.
+  final Duration closePoll;
+  ScriptSetupTokenConsole(
+      {required this.launcher,
+      required this.visible,
+      required this.runDir,
+      SetupProcessRunner? run,
+      bool? mac,
+      this.closePoll = const Duration(milliseconds: 300)})
+      : _run = run ?? _processRun,
+        mac = mac ?? Platform.isMacOS;
 
   Process? _process;
   File? _log;
 
+  /// The visible Terminal.app window's tty (`/dev/ttys004`), once it opened.
+  String? windowTty;
+
   List<String> get _claude => [launcher.executable, ...launcher.leadingArgs, 'setup-token'];
+
+  /// The visible window's command: `script` records setup-token's screen into [logPath]; when
+  /// it ends the screen and scrollback are wiped (the token was on them) and the shell exits.
+  static String visibleCommand(String logPath, String inner) =>
+      "script -q -F ${shellQuote(logPath)} /bin/sh -c ${shellQuote(inner)}; clear; printf '\\033[3J'; exit";
 
   @override
   Future<void> start() async {
     Directory(runDir).createSync(recursive: true);
-    if (!Platform.isWindows) await Process.run('chmod', ['700', runDir]);
+    if (!Platform.isWindows) await _run('chmod', ['700', runDir]);
     final log = File('$runDir/setup-${DateTime.now().microsecondsSinceEpoch}.log')..writeAsStringSync('');
-    if (!Platform.isWindows) await Process.run('chmod', ['600', log.path]);
+    if (!Platform.isWindows) await _run('chmod', ['600', log.path]);
     _log = log;
     final env = setupTokenEnvironment(launcher, visible: visible);
     final wide = 'stty cols 500 rows 60 2>/dev/null; exec ${_claude.map(shellQuote).join(' ')}';
-    if (visible && Platform.isMacOS) {
-      final command = "script -q -F ${shellQuote(log.path)} /bin/sh -c ${shellQuote(wide)}; exit";
-      final r = await Process.run('/usr/bin/osascript',
-          ['-e', 'on run argv\n  tell application "Terminal" to do script (item 1 of argv)\nend run', command]);
-      if (r.exitCode != 0) throw StateError('Terminal could not open a window: ${'${r.stderr}'.trim()}');
+    if (visible && mac) {
+      final r = await _run('/usr/bin/osascript',
+          ['-e', macSignInOpenScript, visibleCommand(log.path, wide), macSignInWindowTitle]);
+      if (r.exitCode != 0) {
+        _deleteLog();
+        throw StateError('Terminal could not open a window: ${'${r.stderr}'.trim()}');
+      }
+      final tty = '${r.stdout}'.trim();
+      windowTty = tty.startsWith('/dev/') ? tty : null;
       return;
     }
     final args = Platform.isMacOS
@@ -291,6 +398,35 @@ class ScriptSetupTokenConsole implements SetupTokenConsole {
       p.kill();
       await p.exitCode.timeout(const Duration(seconds: 5), onTimeout: () => -1);
     }
+    final log = _log;
+    if (visible && mac && log != null) await _closeWindow(log.path);
+    _deleteLog();
+  }
+
+  /// Stops setup-token in the visible window (its `script`, found by the log file in its
+  /// command line) and closes the window once its shell has ended: only the one with
+  /// Perch's tty and title.
+  Future<void> _closeWindow(String logPath) async {
+    try {
+      await _run('/usr/bin/pkill', ['-TERM', '-f', RegExp.escape(logPath)]);
+    } catch (_) {}
+    final tty = windowTty;
+    windowTty = null;
+    if (tty == null) return;
+    for (var i = 0; i < 20; i++) {
+      String out;
+      try {
+        out = '${(await _run('/usr/bin/osascript', ['-e', macSignInCloseScript, tty, macSignInWindowTitle])).stdout}'
+            .trim();
+      } catch (_) {
+        return;
+      }
+      if (out != 'busy' && out != 'exiting') return;
+      await Future<void>.delayed(closePoll);
+    }
+  }
+
+  void _deleteLog() {
     try {
       _log?.deleteSync();
     } catch (_) {}
@@ -365,6 +501,9 @@ class AccountSignIns {
     return l;
   }
 
+  /// Whether a sign-in with [flowId] is open.
+  bool isOpen(String flowId) => _flows.containsKey(flowId);
+
   Future<void> handle(AccountSignIn m) async {
     switch (m.action) {
       case AccountSignInActions.start:
@@ -394,14 +533,35 @@ class AccountSignIns {
       ..visible = visible
       ..generation += 1;
     _flows[f.id] = f;
+    final gen = f.generation;
+    // Steps of this run only: a later restart or a cancel makes an earlier run's late
+    // result count for nothing.
+    bool current() => _flows[f.id] == f && f.generation == gen;
     f.expiry?.cancel();
-    f.expiry = Timer(flowTimeout, () => _fail(f, 'The sign-in took too long. Start again from Accounts.'));
+    f.expiry = Timer(flowTimeout, () {
+      if (current()) _fail(f, 'The sign-in took too long. Start again from Accounts.');
+    });
     final c = console(visible: visible);
     f.console = c;
     try {
       await c.start();
     } catch (e) {
-      await _fail(f, 'Perch could not run claude setup-token on this machine.');
+      if (current()) {
+        await _fail(f, 'Perch could not run claude setup-token on this machine.');
+      } else {
+        try {
+          await c.close();
+        } catch (_) {}
+      }
+      return;
+    }
+    if (!current()) {
+      // Cancelled or started again while this console opened.
+      if (f.console != c) {
+        try {
+          await c.close();
+        } catch (_) {}
+      }
       return;
     }
     if (visible) {
@@ -412,6 +572,7 @@ class AccountSignIns {
       return;
     }
     final url = await _waitFor(f, (s) => signInUrlFrom(s), urlTimeout);
+    if (!current()) return;
     if (url == null) {
       await _fail(f, 'Claude Code did not show a sign-in link. Try again, or Sign in at the machine.');
       return;
@@ -433,12 +594,13 @@ class AccountSignIns {
     if (code.isEmpty) throw ArgumentError('Paste the code the sign-in page showed.');
     if (f.state != AccountSignInStates.url) throw StateError('Perch is still busy with the last code.');
     _emit(f, AccountSignInStates.checking);
+    final gen = f.generation;
+    bool current() => _flows[f.id] == f && f.generation == gen;
     final shortBefore = shortCodeMessages(await c.screen() ?? '');
     if (!await c.type(code)) {
-      await _fail(f, 'Perch could not type the code into claude setup-token.');
+      if (current()) await _fail(f, 'Perch could not type the code into claude setup-token.');
       return;
     }
-    final gen = f.generation;
     final outcome = await _waitFor(f, (s) {
       final t = tokenFrom(s);
       if (t != null) return (token: t, screen: s, error: null);
@@ -446,7 +608,7 @@ class AccountSignIns {
       final e = signInError(s);
       return e == null ? null : (token: null, screen: s, error: e);
     }, tokenTimeout);
-    if (_flows[f.id] != f || f.generation != gen) return;
+    if (!current()) return;
     if (outcome == null) {
       await _fail(f, 'Claude Code did not finish the sign-in. Try again, or Sign in at the machine.');
       return;
@@ -469,6 +631,7 @@ class AccountSignIns {
       final u = signInUrlFrom(s);
       return u != null && u != before && waitingForCode(s) ? u : null;
     }, urlTimeout);
+    if (!current()) return;
     if (url == null) {
       await _fail(f, '${outcome.error} Try again, or Sign in at the machine.');
       return;

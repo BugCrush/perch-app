@@ -150,6 +150,37 @@ void main() {
     expect(HostState.load(state.directory).oldBoards, isEmpty);
   });
 
+  test('moving_a_device_to_watch_only_rotates_the_key_and_tells_the_full_ones', () async {
+    final k = newBoardKey();
+    state.takeBoardKey(k.boardId, base64UrlNoPad(k.key), version(10));
+    final stays = await device();
+    final down = await device();
+    final from = stays.received.length;
+    final downFrom = down.received.length;
+    server.setDevicePermission(down.id, DevicePermissions.watch);
+    final rotated = await stays.next<BoardKeyFromHost>(from: from);
+    expect(rotated.boardId, isNot(k.boardId));
+    expect(state.boardId, rotated.boardId);
+    expect(state.oldBoards.map((b) => b.boardId), [k.boardId]);
+    await Future<void>.delayed(const Duration(milliseconds: 200));
+    expect(down.received.skip(downFrom).whereType<BoardKeyFromHost>(), isEmpty);
+    // Back to full: it gets the current key; no rotation for an upgrade.
+    final before = state.boardId;
+    server.setDevicePermission(down.id, DevicePermissions.full);
+    expect(state.boardId, before);
+  });
+
+  test('moving_a_device_to_watch_only_with_no_host_running_rotates_in_host_json', () {
+    final k = newBoardKey();
+    final s = HostState.load('${tmp.path}${sep}other2');
+    s.takeBoardKey(k.boardId, base64UrlNoPad(k.key), version(10));
+    s.approveDevice('dev-y', name: 'Y', permission: DevicePermissions.full);
+    s.setDevicePermission('dev-y', DevicePermissions.watch);
+    final again = HostState.load(s.directory);
+    expect(again.boardId, isNot(k.boardId));
+    expect(again.oldBoards.single.boardId, k.boardId);
+  });
+
   test('removing_a_device_with_no_host_running_rotates_in_host_json', () {
     final k = newBoardKey();
     final s = HostState.load('${tmp.path}${sep}other');

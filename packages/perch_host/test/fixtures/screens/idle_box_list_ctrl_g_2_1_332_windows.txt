@@ -1,0 +1,24 @@
+  filler line 091: the quick brown fox jumps over the lazy dog, then naps.
+  filler line 092: the quick brown fox jumps over the lazy dog, then naps.
+  filler line 093: the quick brown fox jumps over the lazy dog, then naps.
+  filler line 094: the quick brown fox jumps over the lazy dog, then naps.
+  filler line 095: the quick brown fox jumps over the lazy dog, then naps.
+  filler line 096: the quick brown fox jumps over the lazy dog, then naps.
+  filler line 097: the quick brown fox jumps over the lazy dog, then naps.
+  filler line 098: the quick brown fox jumps over the lazy dog, then naps.
+  filler line 099: the quick brown fox jumps over the lazy dog, then naps.
+  filler line 100: the quick brown fox jumps over the lazy dog, then naps.
+● LONG 100
+✻ Brewed for 1s · done 5:32 AM
+> Do these, then reply with the word DONE only:
+  1. Count to three silently.
+  2. Think of a colour.
+● DONE
+✻ Churned for 1s · done 5:35 AM
+─────────────────────────────────────────────────────────────────────────────────────────────────────────────── w5 one ─
+> Do these, then reply with the word DONE only:
+  1. Count to three silently.
+  2. Think of a colour.
+────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
+  ⏵⏵ auto mode on (shift+tab to cycle)                                                       ctrl+g to edit in Notepad
+

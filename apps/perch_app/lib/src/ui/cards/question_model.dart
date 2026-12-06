@@ -47,6 +47,18 @@ class QuestionModel extends ChangeNotifier {
   /// Submit sent the answers (it sends them once).
   bool submitted = false;
 
+  /// The answers did not reach the machine (offline, or it never answered): Submit works
+  /// again, with every choice kept.
+  void reopen() {
+    if (!submitted) return;
+    submitted = false;
+    notifyListeners();
+  }
+
+  /// Something was chosen or typed and not sent yet.
+  bool get inProgress =>
+      !submitted && (page > 0 || [for (var i = 0; i < questions.length; i++) answerOf(i)].any((a) => a.isNotEmpty));
+
   int get pages => questions.length + 1;
   bool get onReview => page >= questions.length;
 

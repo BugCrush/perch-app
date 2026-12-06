@@ -1,4 +1,4 @@
-import { env, runInDurableObject, SELF } from "cloudflare:test";
+import { env, runDurableObjectAlarm, runInDurableObject, SELF } from "cloudflare:test";
 import { describe, expect, it } from "vitest";
 
 import type { MachineRelay } from "../src/machine";
@@ -170,7 +170,9 @@ describe("forwarding", () => {
 
     const host = await connectHost(mid);
     expect(await phone.nextJson()).toEqual({ t: "hostOnline" });
-    // The frame sent while the host was away was dropped, not queued.
+    // The host learns the waiting device; the frame sent while it was away was dropped,
+    // not queued.
+    expect(await host.nextJson()).toEqual({ t: "open", d: "phone" });
     expect(await host.silent(300)).toBe(true);
 
     host.close();
@@ -210,6 +212,54 @@ describe("forwarding", () => {
     }
     expect(joined.length).toBe(total.length);
     expect(joined.every((b, i) => b === total[i])).toBe(true);
+    phone.close();
+    host.close();
+  });
+
+  it("a host that reconnects is told about every connected device before they start again", async () => {
+    const mid = newMachineId();
+    const host = await connectHost(mid);
+    const phone = await connectDevice(mid, "phone");
+    const laptop = await connectDevice(mid, "laptop");
+    await host.nextJson();
+    await host.nextJson();
+    const again = await connectHost(mid);
+    expect((await host.whenClosed()).code).toBe(4000);
+    const opened = [await again.nextJson(), await again.nextJson()].map((m) => m.d).sort();
+    expect(opened).toEqual(["laptop", "phone"]);
+    expect(await phone.nextJson()).toEqual({ t: "hostOnline" });
+    expect(await laptop.nextJson()).toEqual({ t: "hostOnline" });
+    // A fresh handshake from the phone reaches the new host.
+    phone.send(randomFrame(12, 5));
+    expect(openEnvelope(await again.nextBytes()).deviceId).toBe("phone");
+    phone.close();
+    laptop.close();
+    again.close();
+  });
+
+  it("keeps frames in arrival order while a pool report is slow", async () => {
+    const mid = newMachineId();
+    const host = await connectHost(mid);
+    const phone = await connectDevice(mid, "phone");
+    await host.nextJson();
+    // Every frame reports to the pool; the first report takes a while (another object).
+    await runInDurableObject(stubFor(mid), (instance: MachineRelay) => {
+      instance.reportEvery = 1;
+      let calls = 0;
+      (instance as unknown as { admin: () => unknown }).admin = () => ({
+        report: async () => {
+          calls++;
+          if (calls === 1) await new Promise((r) => setTimeout(r, 300));
+          return { shut: false, revoked: false, used: 0, limit: 1 };
+        },
+      });
+    });
+    for (let i = 1; i <= 4; i++) phone.send(randomFrame(8, i));
+    for (let i = 1; i <= 4; i++) {
+      expect([...openEnvelope(await host.nextBytes()).frame]).toEqual([...randomFrame(8, i)]);
+    }
+    for (let i = 1; i <= 4; i++) host.send(envelope("phone", randomFrame(9, i)));
+    for (let i = 1; i <= 4; i++) expect([...(await phone.nextBytes())]).toEqual([...randomFrame(9, i)]);
     phone.close();
     host.close();
   });
@@ -347,6 +397,28 @@ describe("daily cap per machine", () => {
     const got = openEnvelope(await host.nextBytes());
     expect(got.deviceId).toBe("phone");
     expect(host.closed).toBeNull();
+    host.close();
+    phone.close();
+  });
+
+  it("the day's count and the unreported units survive the object going to sleep", async () => {
+    const mid = newMachineId();
+    const host = await connectHost(mid);
+    const phone = await connectDevice(mid, "phone");
+    await host.nextJson();
+    await runInDurableObject(stubFor(mid), (instance: MachineRelay) => {
+      instance.reportEvery = 1_000_000;
+    });
+    // A short burst: under the hundred messages that write the count by themselves.
+    for (let i = 0; i < 30; i++) phone.send(randomFrame(8, i));
+    for (let i = 0; i < 30; i++) await host.nextBytes();
+    // The object writes what it has a moment later (an alarm), then may sleep.
+    expect(await runDurableObjectAlarm(stubFor(mid))).toBe(true);
+    await runInDurableObject(stubFor(mid), (instance: MachineRelay) => instance.forgetForTest());
+    const r = await SELF.fetch(`https://relay.test/m/${mid}/usage`, { headers: { Authorization: `Bearer ${HOST_TOKEN}` } });
+    expect(await r.json()).toMatchObject({ messagesToday: 30 });
+    const unreported = await runInDurableObject(stubFor(mid), (_i, state) => state.storage.get<number>("unreported"));
+    expect(unreported).toBeGreaterThanOrEqual(30 + 2 * 20); // the frames and both sockets
     host.close();
     phone.close();
   });

@@ -18,7 +18,10 @@ void main() {
 
   Future<void> show(WidgetTester tester) async {
     answers = [];
-    await tester.pumpWidget(glassApp(GlassScaffold(child: ListView(children: [PlanCard(prompt: plan, onAnswer: answers.add)]))));
+    await tester.pumpWidget(glassApp(GlassScaffold(child: ListView(children: [PlanCard(prompt: plan, onAnswer: (a) {
+      answers.add(a);
+      return true;
+    })]))));
     await tester.pumpAndSettle();
   }
 

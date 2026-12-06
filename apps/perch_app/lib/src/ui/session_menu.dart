@@ -24,6 +24,7 @@ IconData sessionMenuIcon(SessionMenuItem i) => switch (i) {
       SessionMenuItem.model => Icons.memory_rounded,
       SessionMenuItem.pin => Icons.push_pin_rounded,
       SessionMenuItem.unpin => Icons.push_pin_outlined,
+      SessionMenuItem.shareImage => Icons.ios_share_rounded,
       SessionMenuItem.newHere => Icons.add_rounded,
       SessionMenuItem.switchAccount => Icons.switch_account_rounded,
       SessionMenuItem.resume => Icons.play_arrow_rounded,
@@ -34,11 +35,13 @@ IconData sessionMenuIcon(SessionMenuItem i) => switch (i) {
 
 /// Opens [session]'s menu over [context] (a screen) and carries out the choice there.
 /// [onDeleted] runs after the host deleted it (the conversation screen closes).
+/// [onShareImage]: the open conversation offers Share as image (null: not offered).
 Future<void> showSessionMenu(BuildContext context,
     {required HostConnection connection,
     required SessionSummary session,
     required SessionPrefs prefs,
-    VoidCallback? onDeleted}) async {
+    VoidCallback? onDeleted,
+    VoidCallback? onShareImage}) async {
   final mid = connection.machine.id;
   final pinned = prefs.isPinned(mid, session.id);
   final muted = prefs.isMuted(mid, session.id);
@@ -70,7 +73,8 @@ Future<void> showSessionMenu(BuildContext context,
           muted: muted,
           limit: limit,
           accounts: connection.accounts.value?.accounts.isNotEmpty ?? false,
-          control: connection.canControl))
+          control: connection.canControl,
+          shareImage: onShareImage != null))
         MenuRow(
           label: sessionMenuLabel(i),
           icon: sessionMenuIcon(i),
@@ -81,7 +85,8 @@ Future<void> showSessionMenu(BuildContext context,
     ]),
   );
   if (choice == null || !context.mounted) return;
-  await runSessionMenuItem(context, choice, connection: connection, session: session, prefs: prefs, onDeleted: onDeleted);
+  await runSessionMenuItem(context, choice,
+      connection: connection, session: session, prefs: prefs, onDeleted: onDeleted, onShareImage: onShareImage);
 }
 
 /// Carries out one menu item for [session].
@@ -89,7 +94,8 @@ Future<void> runSessionMenuItem(BuildContext context, SessionMenuItem i,
     {required HostConnection connection,
     required SessionSummary session,
     required SessionPrefs prefs,
-    VoidCallback? onDeleted}) async {
+    VoidCallback? onDeleted,
+    VoidCallback? onShareImage}) async {
   final s = session;
   final mid = connection.machine.id;
   final where = machineTitle(connection);
@@ -143,6 +149,8 @@ Future<void> runSessionMenuItem(BuildContext context, SessionMenuItem i,
       }
     case SessionMenuItem.unpin:
       await prefs.unpin(mid, s.id);
+    case SessionMenuItem.shareImage:
+      onShareImage?.call();
     case SessionMenuItem.newHere:
       await showNewSessionSheet(context, connection, folder: s.cwd);
     case SessionMenuItem.switchAccount:

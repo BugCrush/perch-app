@@ -6,6 +6,7 @@
 import 'dart:async';
 import 'dart:convert';
 
+import 'package:crypto/crypto.dart';
 import 'package:perch_protocol/perch_protocol.dart';
 
 import 'claude_session.dart';
@@ -34,7 +35,18 @@ class HostAccounts {
     _load();
   }
 
+  /// How many removed accounts are remembered.
+  static const maxRemoved = 200;
+
   final List<AccountInfo> _accounts = [];
+
+  /// Accounts the owner removed here, with when (ms): a phone that still has one cannot
+  /// give it back ([sync]); a newer sign-in of it can.
+  final Map<String, int> _removed = {};
+
+  /// A hash of each account's token as the vault holds it (this run only, never saved), so
+  /// a sync that changes nothing writes nothing.
+  final Map<String, String> _tokenHashes = {};
   String _active = machineLoginAccountId;
   final Map<String, String> _sessions = {};
   MachineLogin _machine = const MachineLogin(loggedIn: false);
@@ -64,6 +76,12 @@ class HostAccounts {
     }
     final active = j['active'];
     if (active is String && (active == machineLoginAccountId || byId(active) != null)) _active = active;
+    final removed = j['removed'];
+    if (removed is Map) {
+      for (final e in removed.entries) {
+        if (e.key is String && e.value is num) _removed[e.key as String] = (e.value as num).toInt();
+      }
+    }
     final sessions = j['sessions'];
     if (sessions is Map) {
       for (final e in sessions.entries) {
@@ -77,6 +95,7 @@ class HostAccounts {
       'list': [for (final a in _accounts) a.toJson()],
       'active': _active,
       'sessions': _sessions,
+      'removed': _removed,
     });
   }
 
@@ -85,12 +104,29 @@ class HostAccounts {
     if (!_disposed) _changes.add(null);
   }
 
-  /// Adds or updates each account (its token into the vault). Never removes one.
-  Future<void> sync(List<AccountWithToken> incoming) async {
+  /// Adds or updates each account (its token into the vault). Never removes one. An account
+  /// removed here is not added back unless it was signed in after the removal (its
+  /// [AccountInfo.createdAtMs]) or [signIn] (it was just signed in on this machine).
+  /// Accounts that did not change are skipped: no vault write, no save, no message.
+  Future<void> sync(List<AccountWithToken> incoming, {bool signIn = false}) async {
     var any = false;
     for (final a in incoming) {
-      if (!validAccountId(a.info.id) || a.info.id == machineLoginAccountId) continue;
-      await vault.put(a.info.id, a.token);
+      final id = a.info.id;
+      if (!validAccountId(id) || id == machineLoginAccountId) continue;
+      final gone = _removed[id];
+      if (!signIn && gone != null && a.info.createdAtMs <= gone) continue;
+      final hash = sha256.convert(utf8.encode(a.token)).toString();
+      final known = byId(id);
+      var sameToken = _tokenHashes[id] == hash;
+      if (!sameToken && known != null && _tokenHashes[id] == null) {
+        // First sync this run: compare with what the vault holds (never logged).
+        sameToken = await vault.get(id) == a.token;
+      }
+      final sameInfo = known != null && jsonEncode(known.toJson()) == jsonEncode(a.info.toJson());
+      if (!sameToken) await vault.put(id, a.token);
+      _tokenHashes[id] = hash;
+      if (sameToken && sameInfo && gone == null) continue;
+      _removed.remove(id);
       _put(a.info);
       any = true;
     }
@@ -107,12 +143,20 @@ class HostAccounts {
   }
 
   /// A sign-in on this machine finished.
-  Future<void> add(AccountInfo info, String token) => sync([AccountWithToken(info: info, token: token)]);
+  Future<void> add(AccountInfo info, String token) => sync([AccountWithToken(info: info, token: token)], signIn: true);
 
   Future<void> remove(String id) async {
     if (id == machineLoginAccountId) throw ArgumentError("This machine's login cannot be removed from Perch.");
     await vault.remove(id);
+    _tokenHashes.remove(id);
     _accounts.removeWhere((a) => a.id == id);
+    if (validAccountId(id)) {
+      _removed.remove(id);
+      _removed[id] = clock().millisecondsSinceEpoch;
+      while (_removed.length > maxRemoved) {
+        _removed.remove(_removed.keys.first);
+      }
+    }
     if (_active == id) _active = machineLoginAccountId;
     _changed();
   }

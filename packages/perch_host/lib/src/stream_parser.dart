@@ -18,6 +18,12 @@ class ParsedPrompt extends ParsedLine {
   const ParsedPrompt(this.prompt);
 }
 
+/// Claude Code withdrew a request it had asked (`control_cancel_request`): its card closes.
+class ParsedPromptCancelled extends ParsedLine {
+  final String requestId;
+  const ParsedPromptCancelled(this.requestId);
+}
+
 class ParsedUsage extends ParsedLine {
   final UsageSnapshot usage;
 
@@ -129,6 +135,16 @@ ParsedLine _parse(Map<String, dynamic> j) {
         limitType: info['rateLimitType'] is String ? info['rateLimitType'] as String : null,
         resetsAt: r is num ? r.toInt() : 0,
       );
+    case 'control_cancel_request':
+      // The CLI withdraws a control request it sent (a permission question answered or
+      // dropped on its side): {"type":"control_cancel_request","request_id":"…"} with the id
+      // at the top level, and no reply is written. Shape as read by Anthropic's Python Agent
+      // SDK (claude-agent-sdk-python, src/claude_agent_sdk/_internal/query.py, `_read_messages`;
+      // checked 2026-11-28); not yet seen in a recorded session. The id is also looked for
+      // inside `request` just in case, and a line without one closes nothing.
+      final inner = j['request'];
+      final rid = j['request_id'] ?? (inner is Map ? inner['request_id'] : null);
+      return rid is String && rid.isNotEmpty ? ParsedPromptCancelled(rid) : const ParsedSkip();
     case 'control_request':
       final req = j['request'];
       if (req is! Map || req['subtype'] != 'can_use_tool') return const ParsedSkip();

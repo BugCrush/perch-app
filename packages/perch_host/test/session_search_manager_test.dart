@@ -1,3 +1,4 @@
+import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
 
@@ -80,6 +81,97 @@ void main() {
     final listed = await manager.list();
     expect(listed.firstWhere((s) => s.id == old).reason, 'Not running');
     await sub.cancel();
+  });
+
+  test('older conversations from the index are listed as not running, newest first, without the running ones', () async {
+    // The owner could not find an old conversation in Not running: only sessions that ended
+    // while this host ran were listed (lost at every host restart).
+    const older = '55555555-5555-4555-8555-555555555555';
+    const empty = '66666666-6666-4666-8666-666666666666';
+    transcript(old, [user('why does the cache miss'), claude('The cache key ignored the locale.')]);
+    transcript(older, [user('sketch the login page'), claude('Here is a sketch.')]);
+    transcript(live, [user('rename the parser'), claude('Renamed.')]);
+    transcript(empty, [jsonEncode({'type': 'summary', 'summary': 'nothing said'})]);
+    final f = File('$config${sep}projects${sep}work-app$sep$older.jsonl');
+    f.setLastModifiedSync(DateTime.now().subtract(const Duration(days: 3)));
+    external.entries = [external.entry(pid: 4242, sessionId: live, cwd: '/work/app', name: 'Parser work')];
+    final indexed = SessionManager(
+        launcher: fakeLauncher(),
+        external: external,
+        claudeConfigDir: config,
+        searchIndexDir: '${tmp.path}${sep}index')
+      // In the test's zone a closure cannot go to another isolate: run it here.
+      ..runIndexWork = <R>(FutureOr<R> Function() work) async => await work();
+    addTearDown(indexed.dispose);
+    await indexed.warmSearchIndex();
+    final listed = await indexed.list();
+    final stopped = [for (final s in listed) if (s.state == SessionState.stopped) s];
+    expect(stopped.map((s) => s.id), [old, older], reason: 'newest first; the running one and an empty one left out');
+    expect(stopped.first.name, 'why does the cache miss');
+    expect(stopped.first.cwd, '/work/app');
+    expect(stopped.first.reason, 'Not running');
+    expect(stopped.first.live, isFalse);
+    // Opening one works as for a search hit.
+    final h = indexed.history(old);
+    expect([for (final e in h.events) if (e is AssistantText) e.text], ['The cache key ignored the locale.']);
+    // Deleted from the phone: gone from the list.
+    await indexed.delete(older);
+    expect((await indexed.list()).where((s) => s.id == older), isEmpty);
+  });
+
+  group('index updates run one at a time', () {
+    late SessionManager indexed;
+    var running = 0;
+    var most = 0;
+    late Duration hold;
+
+    setUp(() {
+      running = 0;
+      most = 0;
+      hold = const Duration(milliseconds: 200);
+      indexed = SessionManager(
+          launcher: fakeLauncher(),
+          external: external,
+          claudeConfigDir: config,
+          searchIndexDir: '${tmp.path}${sep}index')
+        ..runIndexWork = <R>(FutureOr<R> Function() work) async {
+          running++;
+          if (running > most) most = running;
+          try {
+            await Future<void>.delayed(hold);
+            return await work();
+          } finally {
+            running--;
+          }
+        };
+    });
+    tearDown(() => indexed.dispose());
+
+    test('a search waits for the start-up build, then searches', () async {
+      transcript(old, [user('serial words'), claude('More serial words.')]);
+      final warm = indexed.warmSearchIndex();
+      final again = indexed.warmSearchIndex(); // reuses the build in flight
+      final results = await Future.wait([indexed.search('serial'), indexed.search('words')]);
+      await warm;
+      await again;
+      expect(most, 1);
+      expect(results[0].hits, hasLength(2));
+      expect(results[1].hits, hasLength(2));
+    });
+
+    test('a search that cannot wait any longer reads without writing', () async {
+      transcript(old, [user('slow build words')]);
+      hold = const Duration(seconds: 2);
+      indexed.searchBudget = const Duration(milliseconds: 100);
+      final warm = indexed.warmSearchIndex();
+      await Future<void>.delayed(const Duration(milliseconds: 20));
+      hold = Duration.zero;
+      final r = await indexed.search('slow build');
+      expect(running, 1, reason: 'the build still runs');
+      expect(r.hits.single.snippet, 'slow build words');
+      await warm;
+      expect(most, 2, reason: 'the read-only search ran beside it');
+    });
   });
 
   test('ids that are not Claude Code session ids never reach the file system', () {

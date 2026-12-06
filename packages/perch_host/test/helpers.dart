@@ -43,9 +43,15 @@ Future<void> waitForState(ClaudeSession s, SessionState want, {Duration timeout 
 }
 
 /// A TerminalConsole that records what it was asked to do and shows scripted screens.
-class FakeConsoleTyper implements TerminalConsole {
+class FakeConsoleTyper implements TerminalConsole, MessageTyper, DraftReader, ProcessMemory {
   @override
   bool supported;
+
+  /// Pids whose process the session manager told it to forget (a new session listed).
+  final List<int> forgotten = [];
+
+  @override
+  void forgetProcess(int pid) => forgotten.add(pid);
   bool result;
 
   /// `type` calls (text submitted with Enter).
@@ -67,11 +73,34 @@ class FakeConsoleTyper implements TerminalConsole {
     onAction?.call(a);
   }
 
+  /// How long each `type` takes; when set, `typed:<text>` is recorded once it is done.
+  Duration? typeDelay;
+
   @override
   Future<bool> type(int pid, String text) async {
     calls.add((pid: pid, text: text));
     _did('type:$text');
+    final d = typeDelay;
+    if (d != null) {
+      await Future<void>.delayed(d);
+      actions.add('typed:$text');
+    }
     return result;
+  }
+
+  /// What [typeMessage] reports; null: sent when [type] succeeds, else not typed.
+  TypeOutcome? outcome;
+
+  /// What [hasDraft] says (null: this console cannot tell).
+  bool? draft;
+
+  @override
+  Future<bool?> hasDraft(int pid) async => draft;
+
+  @override
+  Future<TypeOutcome> typeMessage(int pid, String text) async {
+    final ok = await type(pid, text);
+    return outcome ?? (ok ? TypeOutcome.sent : TypeOutcome.notTyped);
   }
 
   @override
@@ -86,10 +115,21 @@ class FakeConsoleTyper implements TerminalConsole {
     return result;
   }
 
+  /// Screen reads so far.
+  int screenCalls = 0;
+
+  /// Called with the read's number before the screen is returned (a test can hold a read
+  /// there, as a slow terminal); the screen returned is the one shown when it was asked.
+  Future<void> Function(int call)? onScreen;
+
   @override
   Future<String?> screen(int pid) async {
     actions.add('screen');
-    return currentScreen;
+    final shown = currentScreen;
+    final n = ++screenCalls;
+    final hold = onScreen;
+    if (hold != null) await hold(n);
+    return shown;
   }
 
   /// Called when a session's tab is brought forward (a Warp tab can be read only in front).
@@ -148,10 +188,21 @@ class FakeExternalSessions extends ExternalSessions {
   /// How many times the listing was asked for.
   int listCalls = 0;
 
+  /// When true, `claude agents --json` fails (a non-zero exit, a timeout).
+  bool failing = false;
+
+  /// Called with the call's number after the entries were taken and before they are
+  /// returned (a test can hold a listing there, as a slow `claude agents --json`).
+  Future<void> Function(int call)? onList;
+
   @override
-  Future<List<ExternalEntry>> listEntries() async {
-    listCalls++;
-    return List.of(entries);
+  Future<List<ExternalEntry>?> tryListEntries() async {
+    final call = ++listCalls;
+    final snapshot = List.of(entries);
+    final fails = failing;
+    final hold = onList;
+    if (hold != null) await hold(call);
+    return fails ? null : snapshot;
   }
 
   @override

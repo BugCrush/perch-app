@@ -14,7 +14,7 @@ import 'dart:typed_data';
 import 'package:perch_protocol/perch_protocol.dart';
 
 import 'frame_link.dart';
-import 'host_board_relay.dart' show ioRelayHttp;
+import 'host_board_relay.dart' show DailyLimitWait, ioRelayHttp;
 import 'host_state.dart';
 import 'server.dart';
 
@@ -107,8 +107,27 @@ class RelayClient implements RemoteTransport {
     this.pingInterval = const Duration(seconds: 30),
     this.maxBackoff = const Duration(seconds: 60),
     this.inviteRetry = const Duration(minutes: 5),
+    DateTime Function()? now,
+    DailyLimitWait? limitWait,
+    this.newDayJitter = const Duration(seconds: 60),
+    this.replacedBackoff = const Duration(minutes: 5),
   })  : connector = connector ?? defaultRelayConnector,
-        http = http ?? ioRelayHttp;
+        http = http ?? ioRelayHttp,
+        _now = now ?? DateTime.now,
+        _limitWait = limitWait ?? DailyLimitWait();
+
+  final DateTime Function() _now;
+
+  /// After a daily limit or the pool: when to try again (see [DailyLimitWait]).
+  final DailyLimitWait _limitWait;
+
+  /// At most this much is added to a new-day wait, so machines do not all come at once.
+  final Duration newDayJitter;
+
+  /// How long to wait after the relay closed this connection for a newer one with the same
+  /// machine id (close code 4000): another host runs with this machine's state (two hosts
+  /// would otherwise take the relay from each other every second or so).
+  final Duration replacedBackoff;
 
   /// Why the relay refuses this machine: `inviteRequired`, `inviteInvalid`, `inviteFull`,
   /// `inviteRevoked` or `poolUsedUp`; null while it does not.
@@ -119,9 +138,11 @@ class RelayClient implements RemoteTransport {
         'Authorization': 'Bearer ${state.hostToken}',
         'X-Perch-Device-Token-Hash': tokenHash(state.deviceToken),
         if (state.relayInvite != null) 'X-Perch-Invite': state.relayInvite!,
+        // After forget-devices: the old id, and proof this host held it (its host token).
+        if (state.relayReplaces case final r?) ...{'X-Perch-Replaces': r.machineId, 'X-Perch-Replaces-Token': r.hostToken},
       };
 
-  static const _inviteErrors = {'inviteRequired', 'inviteInvalid', 'inviteFull', 'inviteRevoked'};
+  static const _inviteErrors = {'inviteRequired', 'inviteInvalid', 'inviteFull', 'inviteRevoked', 'machineReplaced'};
 
   /// What the owner reads for a refusal.
   static String refusalText(String refusal) => switch (refusal) {
@@ -129,6 +150,8 @@ class RelayClient implements RemoteTransport {
         'inviteInvalid' => 'the relay does not know this invite code',
         'inviteFull' => 'this invite code is already used by as many machines as it allows',
         'inviteRevoked' => 'this machine\'s invite was revoked by the relay\'s owner',
+        'machineReplaced' =>
+          'the relay retired this machine id: forget-devices gave this machine a new one (another copy of its state runs elsewhere?)',
         'poolUsedUp' => 'the shared relay pool is used up for today: devices reach this machine on its network only until 00:00 UTC',
         _ => refusal,
       };
@@ -148,15 +171,19 @@ class RelayClient implements RemoteTransport {
     }
   }
 
-  /// Waits until the next 00:00 UTC (and a little), then connects again.
+  /// Waits until the next 00:00 UTC (and a little), then connects again; refused again
+  /// right after that (a host clock running fast), it tries every few minutes instead.
   void _waitForNewDay() {
-    final now = DateTime.now().toUtc();
-    final until = DateTime.utc(now.year, now.month, now.day + 1);
+    final now = _now().toUtc();
+    final until = _limitWait.refused(now);
     limitedUntil = until;
     _retry?.cancel();
-    _retry = Timer(until.difference(now) + Duration(seconds: 5 + Random().nextInt(60)), () {
+    final jitterMs = newDayJitter.inMilliseconds;
+    final extra = Duration(milliseconds: jitterMs <= 0 ? 0 : 5000 + Random().nextInt(jitterMs));
+    _retry = Timer(until.difference(now) + extra, () {
       limitedUntil = null;
       refusal = null;
+      _limitWait.trying(_now().toUtc());
       _backoff = const Duration(seconds: 1);
       unawaited(_connect());
     });
@@ -255,6 +282,10 @@ class RelayClient implements RemoteTransport {
       return;
     }
     refusal = null;
+    // The relay took this machine id (a refused first contact never upgrades the socket).
+    try {
+      state.clearRelayReplaces();
+    } catch (_) {}
     if (!_running) {
       unawaited(ws.close(1000, 'host stopped'));
       return;
@@ -308,6 +339,13 @@ class RelayClient implements RemoteTransport {
     }
     if (ws.closeCode == 4030) return _refused('poolUsedUp');
     if (ws.closeCode == 4031) return _refused('inviteRevoked');
+    if (ws.closeCode == 4000) {
+      final wait = replacedBackoff + Duration(milliseconds: Random().nextInt(1 + replacedBackoff.inMilliseconds ~/ 5));
+      _setStatus('another host with this machine id took the relay connection; trying again in ${wait.inMinutes > 0 ? '${wait.inMinutes} min' : '${wait.inSeconds} s'}');
+      _retry?.cancel();
+      _retry = Timer(wait, () => unawaited(_connect()));
+      return;
+    }
     _scheduleRetry('closed ${ws.closeCode ?? ''}');
   }
 

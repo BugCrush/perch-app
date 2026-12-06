@@ -35,6 +35,9 @@ abstract final class PushKinds {
   /// The relay's shared pool is 80% used today (to the relay owner's devices only).
   static const relayPool = 'relayPool';
 
+  /// Claude Code changed in a way Perch may not read (once per version; about the machine).
+  static const drift = 'drift';
+
   /// Removes the session's notification.
   static const withdraw = 'withdraw';
 }
@@ -45,6 +48,14 @@ const usageLimitPushId = 'perch:usage-limit';
 
 /// The "session" of the relay pool's notification (about the machine, not a session).
 const relayPoolPushId = 'perch:relay-pool';
+
+/// The "session" of the notification that Claude Code changed (about the machine).
+const driftPushId = 'perch:drift';
+
+/// The notification kinds the apps of 1.1.0 did not show (a 1.1.0 app took the drift note
+/// for a session). An app built with this list shows them all and names them in its hello
+/// (`Hello.pushKinds`); the host sends them only to apps that do.
+const newerPushKinds = [PushKinds.drift];
 
 /// The notification inside the sealed payload.
 class PushNote {
@@ -63,6 +74,10 @@ class PushNote {
   /// left out; when every one is muted, nothing shows).
   final List<String> sessionIds;
 
+  /// The ids a session named here had before it moved (ended and resumed under a new id,
+  /// for example on another account): a mute set under an older id still holds.
+  final Map<String, List<String>> formerIds;
+
   const PushNote({
     this.title = '',
     this.body = '',
@@ -71,9 +86,18 @@ class PushNote {
     required this.kind,
     this.promptId,
     this.sessionIds = const [],
+    this.formerIds = const {},
   });
 
   bool get isWithdraw => kind == PushKinds.withdraw;
+
+  /// Whether the phone keeps this to itself, given [muted] (a session id muted there): a
+  /// session counts as muted under any id it had; a machine-wide note only when every
+  /// session it names is.
+  bool isMuted(bool Function(String sessionId) muted) {
+    bool mutedSession(String s) => muted(s) || (formerIds[s]?.any(muted) ?? false);
+    return sessionIds.isNotEmpty ? sessionIds.every(mutedSession) : mutedSession(sessionId);
+  }
 
   Map<String, dynamic> toJson() => {
         'title': title,
@@ -83,6 +107,7 @@ class PushNote {
         'kind': kind,
         if (promptId != null) 'promptId': promptId,
         if (sessionIds.isNotEmpty) 'sessionIds': sessionIds,
+        if (formerIds.isNotEmpty) 'formerIds': formerIds,
       };
 
   static PushNote? fromJson(Object? j) {
@@ -100,6 +125,11 @@ class PushNote {
         for (final s in (j['sessionIds'] is List ? j['sessionIds'] as List : const []))
           if (s is String) s
       ],
+      formerIds: {
+        if (j['formerIds'] case final Map m)
+          for (final e in m.entries)
+            if (e.key is String && e.value is List) e.key as String: [for (final o in e.value as List) if (o is String) o],
+      },
     );
   }
 }

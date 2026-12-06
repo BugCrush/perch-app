@@ -101,6 +101,33 @@ void main() {
       expect(s, contains('goto run'));
     });
 
+    test('a switch exit runs the current launcher in this window, and a failing new build goes back', () {
+      final s = windowsLauncherScript(win().withBuild(exe: r'C:\Users\Some One\AppData\Roaming\perch\releases\1.2.0\perch_host.exe', commit: 'v1.2.0'));
+      final lines = s.split('\r\n');
+      // The host learns it may ask for a switch.
+      expect(lines, contains('set "PERCH_LAUNCHER=%~f0"'));
+      expect(lines, contains('if "%PERCH_CODE%"=="$autostartSwitchExitCode" goto switch'));
+      final sw = lines.sublist(lines.indexOf(':switch'));
+      expect(sw, contains(r'if exist "C:\Users\Some One\AppData\Roaming\perch\autostart\current-launcher.txt" '
+          r'set /p PERCH_NEXT=<"C:\Users\Some One\AppData\Roaming\perch\autostart\current-launcher.txt"'));
+      // Nothing usable named: restart this build rather than leave no host.
+      expect(sw.sublist(0, 8), containsAll(['if not defined PERCH_NEXT goto run', 'if /i "%PERCH_NEXT%"=="%~f0" goto run',
+        'if not exist "%PERCH_NEXT%" goto run']));
+      // Transfer (no call), remembering the way back.
+      expect(sw, contains('endlocal & set "PERCH_FALLBACK_LAUNCHER=%~f0" & set "PERCH_FELL_BACK=" & "%PERCH_NEXT%"'));
+      // A switch is not an error: it never counts toward the restarts or reaches done.
+      final switchAt = lines.indexOf('if "%PERCH_CODE%"=="$autostartSwitchExitCode" goto switch');
+      expect(switchAt, lessThan(lines.indexWhere((l) => l.startsWith('set /a PERCH_TRIES+=1'))));
+      // Giving up, or a missing build, goes back to the launcher this window came from.
+      for (final label in [':giveup', ':noexe', ':nofolder']) {
+        final rest = lines.sublist(lines.indexOf(label));
+        expect(rest.firstWhere((l) => l.startsWith('goto ')), 'goto fallback', reason: label);
+      }
+      final fb = lines.sublist(lines.indexOf(':fallback'));
+      expect(fb, contains('endlocal & set "PERCH_FELL_BACK=1" & set "PERCH_FALLBACK_LAUNCHER=" & "%PERCH_FALLBACK_LAUNCHER%"'));
+      expect(fb.indexOf('if not exist "%PERCH_FALLBACK_LAUNCHER%" goto stop'), lessThan(fb.indexOf('pause')));
+    });
+
     test('non-ASCII paths switch the batch file to UTF-8', () {
       final s = windowsLauncherScript(win(repo: r'D:\Projekte\Größe\perch'));
       expect(s.split('\r\n')[1], 'chcp 65001 >nul');
@@ -277,7 +304,7 @@ void main() {
       expect(xml, contains('<LogonTrigger>'));
     });
 
-    test('windows: enabling again after the repo moved updates the paths and drops the old launcher', () async {
+    test('windows: enabling again after the repo moved updates the paths and keeps the old launcher until the new host runs', () async {
       final a = manager(AutostartPlatform.windows);
       await a.enable(setup(AutostartPlatform.windows));
       final first = a.load()!.launcherPath;
@@ -285,7 +312,10 @@ void main() {
       final second = a.load()!;
       expect(second.setup.repo, p('moved repo'));
       expect(second.launcherPath, isNot(first));
-      expect(File(first).existsSync(), isFalse);
+      // It may be running the host now: cmd reads it from disk as it goes (restart after an
+      // error, the switch to the new build).
+      expect(File(first).existsSync(), isTrue);
+      expect(a.currentLauncher(), second.launcherPath);
       expect(File(second.launcherPath).readAsStringSync(), contains('moved repo'));
       expect(runner.calls.where((c) => c.contains('/Create')).length, 2);
       // Same task name: it is replaced (/F), not deleted.
@@ -361,6 +391,38 @@ void main() {
       expect(files(p('state')), isEmpty);
     });
 
+    test('old launchers stay until a host started by the current one deletes them; disable removes all', () async {
+      runner.outputs['id -u'] = '501\n';
+      final a = manager(native);
+      await a.enable(setup(native));
+      final first = a.load()!.launcherPath;
+      await a.enable(setup(native, repo: p('moved repo')));
+      final second = a.load()!.launcherPath;
+      await a.enable(setup(native, repo: p('moved again')));
+      final third = a.load()!.launcherPath;
+      expect([first, second, third].every((f) => File(f).existsSync()), isTrue);
+      expect(a.currentLauncher(), third);
+      // A host started by an old launcher (it has not switched yet) deletes nothing.
+      expect(a.deleteStaleLaunchers(running: first), isEmpty);
+      expect(a.deleteStaleLaunchers(running: null), isEmpty);
+      // The current one's host keeps the launcher it switched from (its way back).
+      expect(a.deleteStaleLaunchers(running: third, keep: second), [first]);
+      expect(File(second).existsSync(), isTrue);
+      expect(a.deleteStaleLaunchers(running: third), [second]);
+      expect(File(third).existsSync(), isTrue);
+      await a.enable(setup(native, repo: p('once more')));
+      await a.disable();
+      expect(files(p('state')), isEmpty);
+    });
+
+    test('the launchers name the builds they run (a running one is not pruned)', () async {
+      final a = manager(native);
+      final s = setup(native);
+      await a.enable(s.withBuild(exe: p('state/releases/1.0.0/perch_host'), commit: 'v1.0.0'));
+      await a.enable(s.withBuild(exe: p('state/releases/1.1.0/perch_host'), commit: 'v1.1.0'));
+      expect(a.launcherHosts(), {p('state/releases/1.0.0/perch_host'), p('state/releases/1.1.0/perch_host')});
+    });
+
     test('disable when off says so and touches nothing', () async {
       final a = manager(AutostartPlatform.windows);
       final lines = await a.disable();
@@ -406,7 +468,7 @@ void main() {
     test('the mac launcher runs the compiled host under caffeinate', () {
       final s = macLauncherScript(mac().withBuild(exe: '/Users/me/.perch/host/perch_host-abc123-1', commit: 'abc123'));
       expect(s, contains("caffeinate -i '/Users/me/.perch/host/perch_host-abc123-1' serve --port 8787"));
-      expect(s, contains("cd '/Users/me/.perch' || exit 1"));
+      expect(s, contains("cd '/Users/me/.perch' || fallback 1"));
       expect(s, contains("[ -x '/Users/me/.perch/host/perch_host-abc123-1' ]"));
       expect(s, contains("export PERCH_REPO='/Users/me/Desktop/my work/perch'"));
       expect(s, isNot(contains('run bin/perch_host.dart')));
@@ -552,5 +614,108 @@ void main() {
       expect(Directory(copy).existsSync(), isTrue);
       expect(Directory(older).existsSync(), isFalse);
     });
+  });
+
+  // The real launcher scripts run by /bin/sh with fake hosts (shell scripts that log and
+  // exit with a chosen code): the switch to a new build happens in the same window, and a
+  // new build that cannot run hands back to the old one.
+  group('mac launcher switching (runs sh)', () {
+    late Directory tmp;
+    late String log;
+    late int port;
+    String p(String rel) => '${tmp.path}/$rel';
+    setUp(() async {
+      tmp = Directory.systemTemp.createTempSync('perch_switch_');
+      log = p('log.txt');
+      final s = await ServerSocket.bind(InternetAddress.loopbackIPv4, 0);
+      port = s.port;
+      await s.close();
+    });
+    tearDown(() {
+      try {
+        tmp.deleteSync(recursive: true);
+      } catch (_) {}
+    });
+
+    /// A fake host: logs its name, the launcher variables and a run count, then exits with
+    /// the code for that run (the last one repeats).
+    String fakeHost(String name, List<int> codes) {
+      final f = File(p('state/releases/$name/perch_host'))..createSync(recursive: true);
+      final cases = [for (var i = 0; i < codes.length - 1; i++) '  ${i + 1}) exit ${codes[i]} ;;'].join('\n');
+      f.writeAsStringSync('''
+#!/bin/sh
+n=\$(( \$(cat "\$0.count" 2>/dev/null || echo 0) + 1 ))
+echo "\$n" > "\$0.count"
+echo "$name launcher=\$(basename "\$PERCH_LAUNCHER") from=\$(basename "\${PERCH_FALLBACK_LAUNCHER:-none}") fellback=\${PERCH_FELL_BACK:-no}" >> '$log'
+case "\$n" in
+$cases
+  *) exit ${codes.last} ;;
+esac
+''');
+      Process.runSync('chmod', ['+x', f.path]);
+      return f.path;
+    }
+
+    Future<List<String>> enableTwoAndRunFirst(String exe1, String exe2) async {
+      final a = Autostart(
+          platform: AutostartPlatform.macos,
+          stateDir: p('state'),
+          run: (e, args) async => ProcessResult(0, 0, '', ''),
+          launchAgentsDir: p('LaunchAgents'));
+      AutostartSetup s(String exe) => AutostartSetup(
+          platform: AutostartPlatform.macos,
+          port: port,
+          repo: File(exe).parent.path,
+          dart: '',
+          stateDir: p('state'),
+          exe: exe,
+          commit: 'test');
+      await a.enable(s(exe1));
+      final first = a.load()!.launcherPath;
+      await a.enable(s(exe2));
+      final second = a.load()!.launcherPath;
+      // No ten-second back-off in a test.
+      for (final l in [first, second]) {
+        File(l).writeAsStringSync(File(l).readAsStringSync().replaceAll('sleep $autostartBackoffSeconds', 'sleep 0'));
+      }
+      final r = await Process.run('/bin/sh', [first]).timeout(const Duration(seconds: 60));
+      expect(r.exitCode, 0, reason: '${r.stdout}\n${r.stderr}');
+      return [first.split('/').last, second.split('/').last, ...File(log).readAsLinesSync()];
+    }
+
+    test('a switch exit runs the new build in the same window', () async {
+      final out = await enableTwoAndRunFirst(
+          fakeHost('1.0.0', [autostartSwitchExitCode]), fakeHost('1.1.0', [0]));
+      final [l1, l2, ...lines] = out;
+      expect(lines, [
+        '1.0.0 launcher=$l1 from=none fellback=no',
+        '1.1.0 launcher=$l2 from=$l1 fellback=no',
+      ]);
+    }, skip: Platform.isMacOS ? false : 'macOS launcher');
+
+    test('a new build that keeps failing goes back to the old one, which stays', () async {
+      final out = await enableTwoAndRunFirst(
+          fakeHost('1.0.0', [autostartSwitchExitCode, 0]), fakeHost('1.1.0', [1]));
+      final [l1, l2, ...lines] = out;
+      expect(lines.first, '1.0.0 launcher=$l1 from=none fellback=no');
+      expect(lines.where((l) => l.startsWith('1.1.0')).length, autostartMaxRestarts + 1);
+      expect(lines.last, '1.0.0 launcher=$l1 from=none fellback=1');
+      expect(lines[1], '1.1.0 launcher=$l2 from=$l1 fellback=no');
+    }, skip: Platform.isMacOS ? false : 'macOS launcher');
+
+    test('a switch exit with no usable launcher named restarts the same build', () async {
+      final out = await enableTwoAndRunFirst(
+          fakeHost('1.0.0', [autostartSwitchExitCode, 0]), fakeHost('1.1.0', [0]));
+      expect(out.length, 4);
+      // (covered above) ... and with the pointer gone:
+      File(log).deleteSync();
+      for (final f in Directory(p('state/releases/1.0.0')).listSync()) {
+        if (f.path.endsWith('.count')) f.deleteSync();
+      }
+      File(p('state/autostart/$autostartPointerName')).deleteSync();
+      final r = await Process.run('/bin/sh', [p('state/autostart/${out[0]}')]).timeout(const Duration(seconds: 30));
+      expect(r.exitCode, 0);
+      expect(File(log).readAsLinesSync().map((l) => l.split(' ').first), ['1.0.0', '1.0.0']);
+    }, skip: Platform.isMacOS ? false : 'macOS launcher');
   });
 }

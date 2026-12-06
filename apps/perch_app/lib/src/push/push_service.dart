@@ -107,7 +107,7 @@ Future<void> perchNotificationAction(NotificationResponse r) async {
   try {
     DartPluginRegistrant.ensureInitialized();
     final machines = await MachineStore().load(fresh: true);
-    final want = tap.withAction(action);
+    final want = tap.withAction(action, atMs: DateTime.now().millisecondsSinceEpoch);
     if (await sendPushAction(want, machines, await loadDeviceId())) return;
     final machine = machines.where((m) => m.id == tap.machineId).firstOrNull;
     final plugin = FlutterLocalNotificationsPlugin();
@@ -216,6 +216,13 @@ class AndroidPushService implements PushService {
 
   @override
   Future<void> forget(Machine m) async {
+    // Its notifications leave the tray (a tap on one would lead nowhere).
+    try {
+      for (final n in await _plugin.getActiveNotifications()) {
+        final id = n.id;
+        if (id != null && notificationIsFor(n.payload, m.id)) await _plugin.cancel(id: id);
+      }
+    } catch (_) {}
     if (_ready) await _registrar?.unregister(m);
   }
 

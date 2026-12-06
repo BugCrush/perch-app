@@ -97,6 +97,59 @@ void main() {
     expect(accounts.activeId, machineLoginAccountId);
   });
 
+  test('a removed account does not come back from another phone that still has it; a newer sign-in does', () async {
+    var now = DateTime.utc(2026, 11, 20);
+    final a = HostAccounts(vault: vault, store: state, launcher: fakeLauncher(), clock: () => now);
+    final old = AccountInfo(
+        id: 'a', label: 'Personal', createdAtMs: DateTime.utc(2026, 11, 1).millisecondsSinceEpoch);
+    await a.sync([AccountWithToken(info: old, token: tokenA)]);
+    await a.remove('a');
+    // The second phone connects and gives the host every account it has.
+    await a.sync([AccountWithToken(info: old, token: tokenA)]);
+    expect(a.accounts, isEmpty);
+    expect(await vault.get('a'), isNull);
+    // ...also after a restart.
+    final again = HostAccounts(vault: vault, store: HostState.load(tmp.path), launcher: fakeLauncher());
+    await again.sync([AccountWithToken(info: old, token: tokenA)]);
+    expect(again.accounts, isEmpty);
+    await again.dispose();
+    expect(hostJson(), isNot(contains('sk-ant')));
+    // Signed in again later (a new createdAt): welcome back.
+    now = DateTime.utc(2026, 11, 21);
+    final renewed = AccountInfo(id: 'a', label: 'Personal', createdAtMs: now.millisecondsSinceEpoch);
+    await a.sync([AccountWithToken(info: renewed, token: tokenB)]);
+    expect(a.accounts.single.id, 'a');
+    expect(await vault.get('a'), tokenB);
+    // A sign-in on this machine always counts.
+    await a.remove('a');
+    await a.add(old, tokenA);
+    expect(a.accounts.single.id, 'a');
+    await a.dispose();
+  });
+
+  test('syncing accounts that did not change writes nothing and tells no one', () async {
+    final counting = CountingVault();
+    final a = HostAccounts(vault: counting, store: state, launcher: fakeLauncher());
+    final changes = <void>[];
+    a.changes.listen(changes.add);
+    await a.sync([AccountWithToken(info: info('a', 'Personal'), token: tokenA)]);
+    await Future<void>.delayed(Duration.zero);
+    expect((counting.puts, changes.length), (1, 1));
+    final written = File('${tmp.path}${Platform.pathSeparator}host.json').lastModifiedSync();
+    await Future<void>.delayed(const Duration(milliseconds: 20));
+    await a.sync([AccountWithToken(info: info('a', 'Personal'), token: tokenA)]);
+    await Future<void>.delayed(Duration.zero);
+    expect((counting.puts, changes.length), (1, 1));
+    expect(File('${tmp.path}${Platform.pathSeparator}host.json').lastModifiedSync(), written);
+    // A new token, or a new name, is written.
+    await a.sync([AccountWithToken(info: info('a', 'Personal'), token: tokenB)]);
+    await a.sync([AccountWithToken(info: info('a', 'Home'), token: tokenB)]);
+    await Future<void>.delayed(Duration.zero);
+    expect(counting.puts, 2);
+    expect(changes.length, 3);
+    await a.dispose();
+  });
+
   test('tokenFor an unknown account, or one whose token is gone, says so', () async {
     await expectLater(accounts.tokenFor('nope'), throwsA(isA<StateError>()));
     await accounts.sync([AccountWithToken(info: info('a', 'Personal'), token: tokenA)]);
@@ -140,4 +193,14 @@ void main() {
     expect(encodeHost(accounts.message), isNot(contains('sk-ant')));
     expect(accounts.message.accounts.single.id, 'a');
   });
+}
+
+/// A vault that counts its writes.
+class CountingVault extends MemoryTokenVault {
+  int puts = 0;
+  @override
+  Future<void> put(String accountId, String token) async {
+    puts++;
+    await super.put(accountId, token);
+  }
 }

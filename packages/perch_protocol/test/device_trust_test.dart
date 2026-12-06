@@ -14,6 +14,32 @@ void main() {
       final old = decodeClient('{"type":"hello","code":"","deviceName":"Pixel"}') as Hello;
       expect(old.pairing, isNull);
       expect(encodeClient(const Hello(deviceName: 'x')), isNot(contains('pairing')));
+      expect(encodeClient(const Hello(deviceName: 'x')), isNot(contains('proof')));
+    });
+
+    test('hello may carry a pairing proof (optional)', () {
+      final p = newPairingProof();
+      expect(base64UrlDecodeNoPad(p), hasLength(32));
+      final h = decodeClient(encodeClient(Hello(deviceName: 'Pixel', pairing: 2, proof: p))) as Hello;
+      expect(h.proof, p);
+      expect((decodeClient('{"type":"hello","deviceName":"P","pairing":2}') as Hello).proof, isNull);
+    });
+
+    test('hello may say the app uses its own relay token (optional; older apps never do)', () {
+      final h = decodeClient(encodeClient(const Hello(deviceName: 'P', pairing: 2, relayToken: true))) as Hello;
+      expect(h.relayToken, isTrue);
+      expect(encodeClient(const Hello(deviceName: 'P', pairing: 2)), isNot(contains('relayToken')));
+      expect((decodeClient('{"type":"hello","deviceName":"P","pairing":2}') as Hello).relayToken, isFalse);
+      expect((decodeClient('{"type":"hello","deviceName":"P","relayToken":"yes"}') as Hello).relayToken, isFalse);
+    });
+
+    test('hello may name the notification kinds the app shows beyond the first ones (optional)', () {
+      final h = decodeClient(encodeClient(const Hello(deviceName: 'P', pairing: 2, pushKinds: [PushKinds.drift]))) as Hello;
+      expect(h.pushKinds, [PushKinds.drift]);
+      expect(encodeClient(const Hello(deviceName: 'P', pairing: 2)), isNot(contains('pushKinds')));
+      expect((decodeClient('{"type":"hello","deviceName":"P","pairing":2}') as Hello).pushKinds, isEmpty);
+      expect((decodeClient('{"type":"hello","deviceName":"P","pushKinds":"drift"}') as Hello).pushKinds, isEmpty);
+      expect((decodeClient('{"type":"hello","deviceName":"P","pushKinds":["drift",3]}') as Hello).pushKinds, ['drift']);
     });
 
     test('welcome carries the permission; older hosts omit it', () {

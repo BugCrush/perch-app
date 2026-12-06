@@ -104,6 +104,11 @@ abstract interface class LimitSessions {
 
   /// The host's usage data (from sessions it runs), if any.
   UsageSnapshot? get usage;
+
+  /// Runs [body] as the only operation that reads the screen of and types into the session
+  /// (the manager's per-terminal typing lock): a phone message or a card answer cannot
+  /// interleave with the tracker's keys.
+  Future<T> exclusive<T>(String sessionId, Future<T> Function() body);
 }
 
 /// Where the limit and the choice are kept between runs (host.json).
@@ -406,6 +411,11 @@ class UsageLimitTracker {
       case LimitSessionKind.terminal:
         break;
     }
+    await sessions.exclusive(sid, () => _cancelTerminalWait(p, couldNot));
+  }
+
+  Future<void> _cancelTerminalWait(_Paused p, String couldNot) async {
+    final sid = p.id;
     final screen = await sessions.screenOf(sid);
     final now = clock();
     final r = screen == null ? null : readLimitScreen(screen, now);
@@ -487,6 +497,10 @@ class UsageLimitTracker {
   /// screen); Perch sends `please continue` itself at the reset.
   Future<void> _closeMenu(_Paused p) async {
     if (sessions.kindOf(p.id) != LimitSessionKind.terminal) return;
+    await sessions.exclusive(p.id, () => _closeMenuNow(p));
+  }
+
+  Future<void> _closeMenuNow(_Paused p) async {
     final screen = await sessions.screenOf(p.id);
     if (screen == null || !isUsageLimitMenu(screen)) {
       p.menu = false;
@@ -605,6 +619,12 @@ class UsageLimitTracker {
       _problemFor("Perch cannot send please continue to ${sessions.nameOf(sid)} on ${sessions.machineName}");
       return;
     }
+    // At its prompt, then typed, with nothing else typing into it in between.
+    await sessions.exclusive(sid, () => _continueAtPrompt(p, now));
+  }
+
+  Future<void> _continueAtPrompt(_Paused p, bool now) async {
+    final sid = p.id;
     if (!await sessions.atPrompt(sid)) {
       if (_paused[sid] != p) return;
       if (++p.tries < maxTries) {

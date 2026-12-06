@@ -1,3 +1,5 @@
+import 'dart:async';
+
 import 'package:perch_host/src/input_idle.dart';
 import 'package:test/test.dart';
 
@@ -61,5 +63,52 @@ void main() {
     expect(log.covers(now), isTrue);
     expect(log.covers(now.add(const Duration(seconds: 5))), isFalse);
     expect(log.covers(now.subtract(const Duration(minutes: 1))), isFalse, reason: 'input before Perch typed');
+  });
+
+  test('the owner\'s input before Perch pressed keys is sampled when Perch begins', () async {
+    var now = DateTime(2026, 11, 15, 1);
+    var idle = const Duration(seconds: 30);
+    var reads = 0;
+    final log = PerchKeyLog(
+        clock: () => now,
+        sampler: () async {
+          reads++;
+          return idle;
+        });
+    expect(log.ownerInput, isNull);
+    final console = KeyLoggingConsole(FakeConsoleTyper(), log);
+    await console.type(1, 'hi');
+    expect(log.ownerInput, now.subtract(const Duration(seconds: 30)));
+    expect(reads, 1);
+
+    // The next press 2 s later: the latest input then was Perch's own: the owner's stays.
+    now = now.add(const Duration(seconds: 2));
+    idle = const Duration(seconds: 2);
+    await console.pressEnter(1);
+    expect(log.ownerInput, now.subtract(const Duration(seconds: 32)));
+
+    // A reader that fails or hangs never holds the keys back.
+    final stuck = PerchKeyLog(clock: () => now, sampler: () => Completer<Duration?>().future);
+    final started = DateTime.now();
+    await KeyLoggingConsole(FakeConsoleTyper(), stuck).type(1, 'x');
+    expect(DateTime.now().difference(started), lessThan(const Duration(seconds: 2)));
+    expect(stuck.ownerInput, isNull);
+  });
+
+  test('bringing a session forward (Warp switches tabs with keys) and typing a message are logged', () async {
+    var now = DateTime(2026, 11, 15, 1);
+    final log = PerchKeyLog(clock: () => now);
+    final inner = FakeConsoleTyper();
+    var coveredDuring = false;
+    inner.onBringForward = () => coveredDuring = log.covers(now);
+    final console = KeyLoggingConsole(inner, log);
+    await console.bringForward(1);
+    expect(coveredDuring, isTrue);
+    expect(log.covers(now), isTrue, reason: 'just after');
+    now = now.add(const Duration(minutes: 1));
+    expect(log.covers(now), isFalse);
+    final typing = console.typeMessage(1, 'hi');
+    expect(log.covers(now), isTrue, reason: 'while typing a message');
+    await typing;
   });
 }

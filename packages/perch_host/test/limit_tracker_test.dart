@@ -61,6 +61,8 @@ class FakeSessions implements LimitSessions {
   void note(String id, String text) => notes.add('$id:$text');
   @override
   List<AgentRun> agentsAt(String id, DateTime hitAt) => agents[id] ?? const [];
+  @override
+  Future<T> exclusive<T>(String id, Future<T> Function() body) => body();
 }
 
 class MemoryStore implements LimitStore {

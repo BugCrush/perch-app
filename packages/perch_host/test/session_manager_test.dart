@@ -124,6 +124,20 @@ void main() {
     expect(manager.usage, isNotNull);
   });
 
+  test('a_request_claude_code_withdraws_closes_its_card', () async {
+    final opened = <String>[];
+    final closed = <String>[];
+    manager.promptsOpened.listen((p) => opened.add(p.prompt.promptId));
+    manager.promptsClosed.listen((p) => closed.add(p.promptId));
+    final s = await manager.start(cwd: tmp.path, prompt: 'withdraw');
+    await waitUntil(() => opened.isNotEmpty && closed.isNotEmpty, timeout: const Duration(seconds: 10));
+    expect(closed.single, opened.single, reason: 'closed before the turn ends');
+    expect(manager.history(s.id).openPrompts, isEmpty);
+    expect(await stateOf(s.id), SessionState.working);
+    expect(() => manager.answer(s.id, opened.single, const PermissionAnswer(allow: true)),
+        throwsA(isA<Object>().having((e) => e.runtimeType.toString(), 'type', 'PromptAlreadyAnswered')));
+  });
+
   test('perch_session_claude_id_hides_its_external_entry', () async {
     final s = await manager.start(cwd: tmp.path, prompt: 'echo');
     await waitUntil(() async => (await stateOf(s.id)) == SessionState.idle);

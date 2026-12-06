@@ -16,3 +16,9 @@ String formatIst(int utcMs, {DateTime? now}) {
   final today = t.year == n.year && t.month == n.month && t.day == n.day;
   return today ? clock : '${t.day} ${_months[t.month - 1]} $clock';
 }
+
+/// [t] as a full IST date and time: `28 Nov 2026, 14:05 IST`.
+String formatIstFull(DateTime t) {
+  final i = t.toUtc().add(_ist);
+  return '${i.day} ${_months[i.month - 1]} ${i.year}, ${_two(i.hour)}:${_two(i.minute)} IST';
+}

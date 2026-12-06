@@ -32,7 +32,16 @@ abstract interface class TaskSessions {
 
   /// Sends a message, as from the phone (typed, or through the inbox route).
   Future<void> sendTo(String sessionId, String text);
+
+  /// The session as known now (an ended one too), or null when it is not known.
   SessionSummary? summaryOf(String sessionId);
+
+  /// A mark for [listedSince] (the session listings started so far).
+  int get listingMark;
+
+  /// Whether a listing of the machine's sessions that started after [mark] has finished
+  /// (and did not fail): a session still unknown then is gone for good.
+  bool listedSince(int mark);
 
   /// The session's conversation as the host holds it.
   List<ConversationEvent> eventsOf(String sessionId);
@@ -53,6 +62,10 @@ class ManagerTaskSessions implements TaskSessions {
   Future<void> sendTo(String sessionId, String text) => m.send(sessionId, text);
   @override
   SessionSummary? summaryOf(String sessionId) => m.summaryOf(sessionId);
+  @override
+  int get listingMark => m.listingMark;
+  @override
+  bool listedSince(int mark) => m.listedSince(mark);
   @override
   List<ConversationEvent> eventsOf(String sessionId) {
     try {
@@ -82,6 +95,10 @@ class _Memo {
   int? runFromSeq;
   String? activity;
   int? activityAtMs;
+
+  /// The listing mark when the task's session was first found unknown (see
+  /// [TaskSessions.listedSince]); null while it is known.
+  int? missingSince;
 }
 
 class TaskBoard {
@@ -461,7 +478,14 @@ class TaskBoard {
     final sid = t.sessionId;
     if (sid == null || !_awaiting(t.id) || t.column != TaskColumn.inProgress) return false;
     final s = sessions.summaryOf(sid);
-    if (s == null) return false;
+    if (s == null) {
+      // Not known: gone for good (and so ended) once a listing that started after this was
+      // first seen did not find it either. Not while a listing is merely pending (a host
+      // that just started, a listing that failed).
+      final m = _memos[t.id] ??= _Memo();
+      return sessions.listedSince(m.missingSince ??= sessions.listingMark);
+    }
+    _memos[t.id]?.missingSince = null;
     final ended = !s.live || s.state == SessionState.finished || s.state == SessionState.stopped;
     if (!ended && s.state != SessionState.idle) return false;
     if (ended) return true;

@@ -178,7 +178,26 @@ async function act($: Engine, work: () => Promise<void>) {
   } finally {
     busy = false
     redraw($)
+    // Pair was pressed while this ran: ask for the code now.
+    if (pairPending) {
+      pairPending = false
+      if (view.kind === 'pair' && pairing === null) void fetchPairing($)
+    }
   }
+}
+
+/** Pair was pressed while another action ran (act runs one at a time). */
+let pairPending = false
+
+/** Asks the host for the pairing code; waits for an action that is running. */
+async function fetchPairing($: Engine) {
+  if (busy) {
+    pairPending = true
+    return
+  }
+  await act($, async () => {
+    pairing = (await api($, 'pairing')) as unknown as { link: string; qr: string }
+  })
 }
 
 /**
@@ -255,6 +274,7 @@ export const register: Register = on => {
     draft = emptyDraft()
     board = null
     pairing = null
+    pairPending = false
     try {
       await reload($)
     } catch (e) {
@@ -297,7 +317,7 @@ export const register: Register = on => {
           {header}
           <Text> </Text>
           {pairing === null ? (
-            <Text dimColor>{busy ? 'Asking the host for the pairing code…' : 'No pairing code.'}</Text>
+            <Text dimColor>{busy || pairPending ? 'Asking the host for the pairing code…' : 'No pairing code.'}</Text>
           ) : (
             <Box flexDirection="column">
               <Text>Scan this code with your phone's camera (or in the Perch app: Add machine):</Text>
@@ -311,10 +331,16 @@ export const register: Register = on => {
             </Box>
           )}
           <Text> </Text>
+          {pairing === null && !busy && !pairPending && (
+            <Button key="pair-again" onPress={() => void fetchPairing($)}>
+              Ask again
+            </Button>
+          )}
           <Button
             key="back"
             onPress={() => {
               pairing = null
+              pairPending = false
               show($, { kind: 'home' })
             }}
           >
@@ -328,9 +354,7 @@ export const register: Register = on => {
         key="pair"
         onPress={() => {
           show($, { kind: 'pair' })
-          void act($, async () => {
-            pairing = (await api($, 'pairing')) as unknown as { link: string; qr: string }
-          })
+          void fetchPairing($)
         }}
       >
         {status !== null && !status.paired ? 'Pair your phone' : 'Pair another phone'}
@@ -412,7 +436,16 @@ export const register: Register = on => {
           {machineNotes}
           {needsInvite(status) && inviteButton}
           {status !== null && pairButton}
-          <Button key="retry" onPress={() => act($, () => reload($))}>
+          <Button
+            key="retry"
+            onPress={() =>
+              act($, async () => {
+                await reload($)
+                // The board is back: the ring moves off this button, which goes.
+                show($, view)
+              })
+            }
+          >
             Try again
           </Button>
           <Button key="close" onPress={close}>
@@ -422,11 +455,18 @@ export const register: Register = on => {
       )
     }
 
+    const asked = view
     if (view.kind === 'project' || view.kind === 'add' || view.kind === 'task' || view.kind === 'move') {
       if (!projectOf(view.project)) view = { kind: 'home' }
     }
     if ((view.kind === 'task' || view.kind === 'move') && !taskOf(view.task)) {
       view = { kind: 'project', project: view.project }
+    }
+    // The project or task went away: the ring moves to the view shown instead (after this
+    // render, which draws it).
+    if (view !== asked) {
+      const v = view
+      void Promise.resolve().then(() => show($, v))
     }
 
     if (view.kind === 'home') {
@@ -544,6 +584,8 @@ export const register: Register = on => {
           await api($, 'finish', { taskId: tid, column })
           await reload($)
           note = label
+          // Its Review / Done buttons go: the ring moves to the view's first button.
+          show($, view)
         })
       return (
         <Box flexDirection="column">
@@ -596,10 +638,28 @@ export const register: Register = on => {
               variant="primary"
               onPress={() =>
                 act($, async () => {
+                  const from = t.column
                   const res = await api($, 'start', { taskId: tid })
                   const prompt = String(res.prompt ?? '')
                   await $.ui.close({ id: PANE })
-                  await $.prompt.submit({ text: prompt, asUser: true })
+                  try {
+                    await $.prompt.submit({ text: prompt, asUser: true })
+                  } catch (e) {
+                    // The pane is closed: say it in a toast, and put the task back where it
+                    // was (no turn started, so it must not wait In progress).
+                    let back = ''
+                    try {
+                      await api($, 'move', { taskId: tid, column: from })
+                      back = ' The task is back where it was.'
+                    } catch {
+                      back = ' The task stays In progress: move it back in /perch or on the board.'
+                    }
+                    $.ui.toast(
+                      `Perch: could not send "${t.title}" to this session (${e instanceof Error ? e.message : String(e)}).${back}`,
+                      { timeoutMs: 12000 },
+                    )
+                    return
+                  }
                   $.ui.toast(`Perch: started "${t.title}" in this session`)
                 })
               }

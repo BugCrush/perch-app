@@ -273,6 +273,138 @@ void main() {
     });
   });
 
+  test('large_transcript_is_read_in_chunks_with_the_same_lines', () {
+    // About 30 MB: long lines (pictures) between messages, CRLF on some, lines split
+    // across chunk borders, an unfinished last line.
+    final big = 'x' * (3 * 1024 * 1024);
+    final sink = file.openSync(mode: FileMode.write);
+    final want = <String>[];
+    for (var i = 0; i < 10; i++) {
+      sink.writeStringSync('${userLine('msg $i')}${i.isEven ? '\r' : ''}\n');
+      want.add('msg $i');
+      sink.writeStringSync('${assistantLine('pic $i $big')}\n');
+      want.add('pic $i $big');
+    }
+    sink.writeStringSync(userLine('unfinished'));
+    sink.closeSync();
+    tailer = TranscriptTailer(file, poll: const Duration(hours: 1), readChunk: 1024 * 1024);
+    final got = <TranscriptLine>[];
+    tailer!.lines.listen(got.add);
+    tailer!.pollNow();
+    expect(texts(got), want);
+    expect(tailer!.largestRead, inInclusiveRange(1, 1024 * 1024));
+    file.writeAsStringSync('\n${userLine('after')}\n', mode: FileMode.append);
+    tailer!.pollNow();
+    expect(texts(got).skip(want.length).toList(), ['unfinished', 'after']);
+  });
+
+  group('copies', () {
+    const id = '33333333-4444-4555-8666-777777777777';
+    late String config;
+    final sep = Platform.pathSeparator;
+
+    String line(String uuid, String text) => jsonEncode({
+          'type': 'user',
+          'uuid': uuid,
+          'message': {'role': 'user', 'content': text},
+        });
+
+    File copy(String folder, List<String> lines, {DateTime? at}) {
+      final d = Directory('$config${sep}projects$sep$folder')..createSync(recursive: true);
+      final f = File('${d.path}$sep$id.jsonl')..writeAsStringSync('${lines.join('\n')}\n');
+      if (at != null) f.setLastModifiedSync(at);
+      return f;
+    }
+
+    setUp(() => config = '${tmp.path}${sep}config');
+
+    test('a_newer_copy_in_another_project_folder_is_followed_without_repeating_lines', () {
+      final old = copy('-w-a', [line('u1', 'one'), line('u2', 'two')],
+          at: DateTime.now().subtract(const Duration(minutes: 5)));
+      tailer = TranscriptTailer(old,
+          poll: const Duration(hours: 1),
+          locate: () => findTranscript(id, configDir: config),
+          relocateAfter: Duration.zero);
+      final got = <TranscriptLine>[];
+      tailer!.lines.listen(got.add);
+      tailer!.pollNow();
+      expect(texts(got), ['one', 'two']);
+      // Resumed from another folder: Claude Code copies the conversation and goes on there.
+      final resumed = copy('-w-b', [line('u1', 'one'), line('u2', 'two'), line('u3', 'three')]);
+      tailer!.pollNow();
+      expect(texts(got), ['one', 'two', 'three']);
+      expect(tailer!.transcript.path, resumed.path);
+      resumed.writeAsStringSync('${line('u4', 'four')}\n', mode: FileMode.append);
+      tailer!.pollNow();
+      expect(texts(got), ['one', 'two', 'three', 'four']);
+    });
+
+    test('a file replaced by a longer one is read again without repeating lines', () {
+      final f = copy('-w-a', [line('u1', 'one'), line('u2', 'two')]);
+      tailer = TranscriptTailer(f, poll: const Duration(hours: 1));
+      final got = <TranscriptLine>[];
+      tailer!.lines.listen(got.add);
+      tailer!.pollNow();
+      expect(texts(got), ['one', 'two']);
+      // Written anew (a new first line, then the same conversation and more): longer than
+      // what was read, so its length alone does not show it.
+      f.writeAsStringSync('${[
+        '{"type":"permission-mode","permissionMode":"plan"}',
+        line('u1', 'one'),
+        line('u2', 'two'),
+        line('u3', 'three'),
+        line('u4', 'four'),
+      ].join('\n')}\n');
+      tailer!.pollNow();
+      expect(texts(got), ['one', 'two', 'three', 'four']);
+      expect(tailer!.lastPermissionMode, 'plan');
+      // Replaced by a different conversation of its own: all of it is new.
+      f.writeAsStringSync('${[line('x1', 'other one'), line('x2', 'other two'), line('x3', 'other three'), line('x4', 'other four'), line('x5', 'other five')].join('\n')}\n');
+      tailer!.pollNow();
+      expect(texts(got).skip(4), ['other one', 'other two', 'other three', 'other four', 'other five']);
+    });
+
+    test('no copy is looked for before the followed file has been quiet for relocateAfter', () {
+      final old = copy('-w-a', [line('u1', 'one')], at: DateTime.now().subtract(const Duration(minutes: 5)));
+      var asked = 0;
+      tailer = TranscriptTailer(old, poll: const Duration(hours: 1), locate: () {
+        asked++;
+        return findTranscript(id, configDir: config);
+      }, relocateAfter: const Duration(hours: 1));
+      tailer!.lines.listen((_) {});
+      tailer!.pollNow();
+      copy('-w-b', [line('u1', 'one'), line('u2', 'two')]);
+      tailer!.pollNow();
+      expect(asked, 0);
+      expect(tailer!.transcript.path, old.path);
+    });
+  });
+
+  test('from_end_follows_subagents_already_running_from_their_end', () {
+    final sep = Platform.pathSeparator;
+    file.writeAsStringSync('${userLine('main')}\n');
+    final dir = Directory('${tmp.path}${sep}abc${sep}subagents')..createSync(recursive: true);
+    File meta(String id) => File('${dir.path}${sep}agent-$id.meta.json');
+    File lines(String id) => File('${dir.path}${sep}agent-$id.jsonl');
+    meta('run').writeAsStringSync(jsonEncode({'description': 'Running', 'toolUseId': 'toolu_R'}));
+    lines('run').writeAsStringSync('${userLine('run old')}\n');
+    meta('done').writeAsStringSync(jsonEncode({'description': 'Done', 'toolUseId': 'toolu_D', 'finished': true}));
+    lines('done').writeAsStringSync('${userLine('done old')}\n');
+    tailer = TranscriptTailer(file, poll: const Duration(hours: 1), fromEnd: true);
+    final got = <TranscriptLine>[];
+    tailer!.lines.listen(got.add);
+    tailer!.pollNow();
+    expect(got, isEmpty, reason: 'what was there is skipped, and a subagent finished before is not news');
+    lines('run').writeAsStringSync('${userLine('run new')}\n', mode: FileMode.append);
+    meta('run').writeAsStringSync(jsonEncode({'description': 'Running', 'toolUseId': 'toolu_R', 'finished': true}));
+    tailer!.pollNow();
+    final events = [for (final l in got) if (l is TranscriptEvents) ...l.events];
+    expect(texts(got), ['run new']);
+    expect(events.whereType<UserMessage>().single.parentToolUseId, 'toolu_R');
+    expect(events.whereType<SubagentFinished>().map((e) => e.taskId), ['run']);
+    expect(events.whereType<SubagentStarted>(), isEmpty, reason: 'its start was shown before the take-over');
+  });
+
   test('from_end_skips_existing_content', () async {
     file.writeAsStringSync('${userLine('old')}\n');
     tailer = TranscriptTailer(file, poll: fast, fromEnd: true);

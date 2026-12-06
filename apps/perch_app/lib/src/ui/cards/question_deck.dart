@@ -13,20 +13,27 @@ import '../glass/click.dart';
 
 class QuestionDeck extends StatefulWidget {
   final PromptRequest prompt;
-  final void Function(QuestionAnswer) onSubmit;
-  const QuestionDeck({super.key, required this.prompt, required this.onSubmit});
+  /// Sends the answers; false when they could not go out (Submit works again).
+  final bool Function(QuestionAnswer) onSubmit;
+
+  /// The deck's answers, kept by the session screen so they outlive this card (a newer
+  /// prompt, a rebuilt card); null: the deck keeps its own.
+  final QuestionModel? model;
+  const QuestionDeck({super.key, required this.prompt, required this.onSubmit, this.model});
 
   @override
   State<QuestionDeck> createState() => _QuestionDeckState();
 }
 
 class _QuestionDeckState extends State<QuestionDeck> {
-  late final QuestionModel _q = QuestionModel(widget.prompt.input);
-  late final List<TextEditingController> _other = [for (final _ in _q.questions) TextEditingController()];
+  late final QuestionModel _q = widget.model ?? QuestionModel(widget.prompt.input);
+  late final List<TextEditingController> _other = [
+    for (var i = 0; i < _q.questions.length; i++) TextEditingController(text: _q.otherText(i))
+  ];
 
   @override
   void dispose() {
-    _q.dispose();
+    if (widget.model == null) _q.dispose();
     for (final c in _other) {
       c.dispose();
     }
@@ -39,13 +46,16 @@ class _QuestionDeckState extends State<QuestionDeck> {
       buzz(Haptic.heavy);
       return;
     }
+    if (!widget.onSubmit(a)) {
+      _q.reopen();
+      return;
+    }
     buzz(Haptic.medium);
-    widget.onSubmit(a);
   }
 
   /// 1 when the last page change went forward, -1 when it went back.
   double _direction = 1;
-  int _shown = 0;
+  late int _shown = _q.page;
 
   @override
   Widget build(BuildContext context) => ListenableBuilder(

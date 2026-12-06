@@ -135,6 +135,14 @@ void main() {
     expect((await a.next<GitRemotesMessage>()).folders, isA<List<GitFolder>>());
   });
 
+  test('task_errors_carry_the_request_ref', () async {
+    final a = await phone();
+    final from = a.received.length;
+    a.send(const MoveTask(taskId: 'no-such-task', column: TaskColumn.done, ref: 'refmove1'));
+    final e = await a.next<ErrorMessage>(from: from);
+    expect(e.ref, 'refmove1');
+  });
+
   test('set_session_model_is_answered', () async {
     final a = await phone();
     final s = await manager.start(cwd: tmp.path, prompt: 'echo hi');
@@ -142,6 +150,10 @@ void main() {
     a.send(SetSessionModel(sessionId: s.id, model: 'sonnet'));
     final d = await a.next<SessionActionDone>(where: (d) => d.action == SessionActions.model);
     expect(d.message, 'Model: sonnet');
+    expect(d.ref, isNull);
+    a.send(SetSessionModel(sessionId: s.id, model: 'haiku', ref: 'refmodel'));
+    final d2 = await a.next<SessionActionDone>(where: (d) => d.ref == 'refmodel');
+    expect(d2.sessionId, s.id);
   });
 
   test('the_files_of_a_session_folder_are_listed_for_at_mentions', () async {

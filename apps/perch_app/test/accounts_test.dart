@@ -288,6 +288,56 @@ void main() {
       await tester.runAsync(() => eventually(() => sent(host).whereType<SyncAccounts>().isNotEmpty));
     });
 
+    testWidgets('closing the sheet while the machine still starts the sign-in cancels it', (tester) async {
+      final host = await home(tester);
+      await tapKey(tester, 'open-menu');
+      await tapKey(tester, 'open-accounts');
+      await tapKey(tester, 'add-account');
+      await tester.enterText(field('Name'), 'Side');
+      await tapKey(tester, 'start-sign-in');
+      await tester.runAsync(() => eventually(() => sent(host).whereType<AccountSignIn>().isNotEmpty));
+      final flow = sent(host).whereType<AccountSignIn>().single.flowId;
+      await tapButton(tester, 'Cancel'); // no link yet: the sheet still shows its first page
+      await tester.runAsync(() => eventually(() => sent(host).whereType<AccountSignIn>().length == 2));
+      final cancel = sent(host).whereType<AccountSignIn>().last;
+      expect((cancel.flowId, cancel.action), (flow, AccountSignInActions.cancel));
+    });
+
+    testWidgets('a sign-in at the machine that the machine forgot (it restarted) ends with a message', (tester) async {
+      final host = await home(tester);
+      await tapKey(tester, 'open-menu');
+      await tapKey(tester, 'open-accounts');
+      await tapKey(tester, 'add-account');
+      await tester.enterText(field('Name'), 'Side');
+      await tapKey(tester, 'start-sign-in');
+      await tester.runAsync(() => eventually(() => sent(host).whereType<AccountSignIn>().isNotEmpty));
+      final flow = sent(host).whereType<AccountSignIn>().single.flowId;
+      host.send(AccountSignInUpdate(flowId: flow, state: AccountSignInStates.atMachine, message: 'Sign in in the terminal window'));
+      await settle(tester);
+      // A reconnect where the host says the step again: nothing changes.
+      host.send(welcome);
+      await settle(tester);
+      host.send(AccountSignInUpdate(flowId: flow, state: AccountSignInStates.atMachine, message: 'Sign in in the terminal window'));
+      await settle(tester);
+      await tester.pump(const Duration(seconds: 20));
+      expect(find.text('Sign in in the terminal window'), findsOneWidget);
+      // A reconnect after which the host does not know it.
+      host.send(welcome);
+      await settle(tester);
+      await tester.pump(const Duration(seconds: 20));
+      await tester.pumpAndSettle();
+      expect(find.textContaining('no longer knows this sign-in'), findsOneWidget);
+    });
+
+    testWidgets('a token from a sign-in this device did not start is never kept', (tester) async {
+      final host = await home(tester);
+      final info = AccountInfo(id: 'acc-stranger', label: 'Stranger', createdAtMs: 1, expiresAtMs: yearOn);
+      host.send(AccountSignInUpdate(flowId: 'acc-stranger', state: AccountSignInStates.done, account: info, token: tokenNew));
+      await settle(tester);
+      expect(phone.withTokens, isEmpty);
+      expect(sent(host).whereType<SyncAccounts>().where((s) => s.accounts.isNotEmpty), isEmpty);
+    });
+
     testWidgets('a name is required before anything runs', (tester) async {
       final host = await home(tester);
       await tapKey(tester, 'open-menu');

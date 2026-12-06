@@ -18,6 +18,14 @@ class FakeTmux {
   final List<List<String>> calls = [];
   int failSendKeys = 0;
 
+  /// What reached tmux on standard input, per call (the call is in [calls] too).
+  final Map<int, String> inputs = {};
+
+  Future<TmuxResult> runIn(String exe, List<String> args, String input) async {
+    inputs[calls.length] = input;
+    return run(exe, args);
+  }
+
   Future<TmuxResult> run(String exe, List<String> args) async {
     if (exe == 'ps') {
       return (exitCode: 0, stdout: [for (final e in parents.entries) '  ${e.key}   ${e.value}'].join('\n'));
@@ -56,7 +64,12 @@ void main() {
     sockets = [];
     fake = FakeTmux();
     console = TmuxTerminalConsole(
-        tmux: 'tmux', socketDirs: [dir.path], run: fake.run, available: true, keyGap: Duration.zero);
+        tmux: 'tmux',
+        socketDirs: [dir.path],
+        run: fake.run,
+        runWithInput: fake.runIn,
+        available: true,
+        keyGap: Duration.zero);
   });
 
   tearDown(() async {
@@ -81,6 +94,22 @@ void main() {
     expect(await console.paneOf(4242), isNull);
   });
 
+  test('a_pid_that_another_process_has_now_is_not_found', () async {
+    final a = await socket('perch-1-2');
+    fake.panes[a] = {500: '%0'};
+    var start = 'Fri Nov 28 10:00:00 2026';
+    console = TmuxTerminalConsole(
+        tmux: 'tmux',
+        socketDirs: [dir.path],
+        run: (exe, args) async => exe == 'ps' && args.contains('lstart=') ? (exitCode: 0, stdout: '$start\n') : fake.run(exe, args),
+        runWithInput: fake.runIn,
+        available: true,
+        keyGap: Duration.zero);
+    expect(await console.paneOf(500), isNotNull);
+    start = 'Fri Nov 28 12:00:00 2026';
+    expect(await console.paneOf(500), isNull);
+  });
+
   test('no_tmux_servers_means_no_pane_and_nothing_typed', () async {
     expect(await console.paneOf(500), isNull);
     expect(await console.type(500, 'hi'), isFalse);
@@ -91,13 +120,53 @@ void main() {
   test('type_pastes_the_message_then_presses_enter_separately', () async {
     final a = await socket('perch-1-2');
     fake.panes[a] = {500: '%0'};
-    expect(await console.type(500, 'first line\r\nsecond "line" ; \$HOME'), isTrue);
-    final sent = fake.calls.where((c) => c[2] != 'list-panes').toList();
+    const text = 'first line\r\nsecond "line" ; \$HOME;';
+    expect(await console.type(500, text), isTrue);
+    final sent = fake.calls.where((c) => c[2] != 'list-panes' && c[2] != 'capture-pane').toList();
+    // The text goes in on standard input, never on tmux's command line (a final ; would be
+    // taken for tmux's command separator, a long message would not fit).
     expect(sent, [
-      ['-S', a, 'set-buffer', '-b', 'perch-message', '--', 'first line\nsecond "line" ; \$HOME', ';', //
-        'paste-buffer', '-p', '-d', '-b', 'perch-message', '-t', '%0'],
+      ['-S', a, 'load-buffer', '-b', 'perch-message-500-1', '-'],
+      ['-S', a, 'paste-buffer', '-p', '-d', '-b', 'perch-message-500-1', '-t', '%0'],
       ['-S', a, 'send-keys', '-t', '%0', 'Enter'],
     ]);
+    expect(fake.inputs[fake.calls.indexWhere((c) => c[2] == 'load-buffer')], 'first line\nsecond "line" ; \$HOME;');
+    expect(sent.expand((c) => c).where((x) => x.contains('HOME')), isEmpty);
+  });
+
+  test('a_dialog_that_opened_after_the_paste_gets_no_enter', () async {
+    final a = await socket('perch-1-2');
+    fake.panes[a] = {500: '%0'};
+    fake.screen = ' Do you want to proceed?\n ❯ 1. Yes\n   2. No\n Esc to cancel\n';
+    expect(await console.typeMessage(500, 'hello'), TypeOutcome.dialog);
+    expect(fake.calls.where((c) => c[2] == 'send-keys'), isEmpty);
+  });
+
+  test('typed_text_in_the_box_is_told_from_grey_placeholders_by_its_colours', () {
+    final rule = '─' * 40;
+    String pane(String box) => '● Done.\n$rule\n$box\n$rule\n  ? for shortcuts\n';
+    // Claude Code's placeholder or suggestion: dim, or a grey colour; the cursor: inverse.
+    expect(TmuxTerminalConsole.draftInColours(pane('❯ \x1b[7mT\x1b[27m\x1b[2mry "fix lint errors"\x1b[22m')), isFalse);
+    expect(TmuxTerminalConsole.draftInColours(pane('❯ \x1b[38;5;244mrun the tests again\x1b[39m')), isFalse);
+    expect(TmuxTerminalConsole.draftInColours(pane('\x1b[38;2;153;153;153m❯\x1b[39m \x1b[7m \x1b[27m')), isFalse);
+    // Typed by the owner: plain.
+    expect(TmuxTerminalConsole.draftInColours(pane('❯ half a thought\x1b[7m \x1b[27m')), isTrue);
+    expect(TmuxTerminalConsole.draftInColours(pane('❯ first line\n  second\x1b[7m \x1b[27m')), isTrue);
+    // No box: cannot tell.
+    expect(TmuxTerminalConsole.draftInColours(' Do you want to proceed?\n ❯ 1. Yes\n'), isNull);
+  });
+
+  test('colours_carry_over_from_one_captured_line_to_the_next', () {
+    // capture-pane -e writes only colour changes, across lines too: a grey suggestion that
+    // wraps has no colour code on its second row.
+    final rule = '─' * 40;
+    String pane(String box) => '● Done.\n$rule\n$box\n$rule\n  ? for shortcuts\n';
+    expect(TmuxTerminalConsole.draftInColours(pane('❯ \x1b[38;5;244mrun the tests again and\n  then fix what fails\x1b[39m')),
+        isFalse);
+    // Dim switched on above the box and never off: the box is dim too.
+    expect(TmuxTerminalConsole.draftInColours('\x1b[2m● Done.\n$rule\n❯ suggestion\n$rule\n'), isFalse);
+    // Switched off at the end of the first row: the second row is typed text.
+    expect(TmuxTerminalConsole.draftInColours(pane('❯ \x1b[2mgrey\x1b[22m\n  typed')), isTrue);
   });
 
   test('keys_are_pressed_one_call_at_a_time_with_special_keys_by_name', () async {
@@ -114,6 +183,23 @@ void main() {
     ]);
     expect(await console.pressEnter(500), isTrue);
     expect(fake.calls.last.sublist(5), ['Enter']);
+  });
+
+  test('typed_text_that_tmux_could_change_goes_through_a_buffer_as_keys', () async {
+    final a = await socket('perch-1-2');
+    fake.panes[a] = {500: '%0'};
+    expect(await console.keys(500, 'an answer;${ConsoleKeys.enter}'), isTrue);
+    final sent = fake.calls.where((c) => c[2] != 'list-panes').toList();
+    expect(sent, [
+      ['-S', a, 'load-buffer', '-b', 'perch-message-500-1', '-'],
+      // Not bracketed: typed into a dialog's text field as keys.
+      ['-S', a, 'paste-buffer', '-d', '-b', 'perch-message-500-1', '-t', '%0'],
+      ['-S', a, 'send-keys', '-t', '%0', 'Enter'],
+    ]);
+    expect(fake.inputs.values.single, 'an answer;');
+    expect(TmuxTerminalConsole.plainLiteral('12'), isTrue);
+    expect(TmuxTerminalConsole.plainLiteral('x' * 65), isFalse);
+    expect(TmuxTerminalConsole.plainLiteral('ends with \\'), isFalse);
   });
 
   test('a_failed_key_press_stops_and_reports_failure', () async {

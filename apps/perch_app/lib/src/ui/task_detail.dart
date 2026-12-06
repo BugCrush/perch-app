@@ -4,14 +4,13 @@
 // to-do list with ticks, the files it touched and the git changes); Run on…, Send notes
 // back, Done, Edit and Share.
 import 'package:flutter/widgets.dart';
-import 'package:flutter_markdown/flutter_markdown.dart';
 import 'package:material_ui/material_ui.dart' show Icons, SelectionArea;
 import 'package:perch_protocol/perch_protocol.dart';
 
 import '../connection/board_store.dart';
 import '../connection/host_connection.dart';
 import 'board_logic.dart';
-import 'conversation.dart' show glassMarkdown;
+import 'conversation.dart' show GlassMarkdownBody, glassMarkdown;
 import 'glass/dots.dart';
 import 'glass/mosaic.dart';
 import 'glass/palette.dart';
@@ -180,7 +179,7 @@ class TaskDetailScreen extends StatelessWidget {
           Text("CLAUDE'S REPORT", style: gCaps(10)),
           const SizedBox(height: 4),
           SelectionArea(
-            child: MarkdownBody(
+            child: GlassMarkdownBody(
               key: const ValueKey('detail-report'),
               data: r.text.isEmpty ? '_Claude gave no answer._' : r.text,
               styleSheet: glassMarkdown(body: gSerif(16, height: 1.5)),

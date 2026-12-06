@@ -40,9 +40,21 @@ class Machine {
 
   /// This device's own key for the machine (base64url), given by the host when the device
   /// was allowed; null until then, or with a host older than device keys. It replaces the
-  /// pairing secret in the handshake and opens this device's notifications; the relay still
-  /// takes tokens made from the pairing secret.
+  /// pairing secret in the handshake and opens this device's notifications, and gives this
+  /// device its own relay token ([relayOwnDeviceToken]) once the machine registered it.
   final String? deviceKey;
+
+  /// The relay URL that wants this device's own token ([relayOwnDeviceToken]) instead of the
+  /// machine's shared device token: learned when that relay refused the shared token for this
+  /// device (close code 4033), forgotten when it refuses the own one. Null: the shared token
+  /// (older relays and hosts, and while the device has no key). Not secret.
+  final String? ownTokenRelay;
+
+  /// While this device asks to pair (no [deviceKey] yet): the random proof it sends with
+  /// every such hello ([Hello.proof]), so the request and the key it brings stay with this
+  /// app. Made for the first hello of a pairing, dropped once the key is stored; a new
+  /// pairing makes a new one. As secret as the pairing secret: never log or show it.
+  final String? pairingProof;
 
   const Machine(
       {required this.id,
@@ -51,7 +63,9 @@ class Machine {
       this.relayUrl,
       this.secret,
       this.alias,
-      this.deviceKey});
+      this.deviceKey,
+      this.pairingProof,
+      this.ownTokenRelay});
 
   /// What the app calls the machine: the alias, else its own name.
   String get displayName => alias ?? label;
@@ -83,6 +97,24 @@ class Machine {
   /// What the handshake is keyed with: the device key, else the pairing secret.
   Uint8List? get channelSecret => keyBytes ?? secretBytes;
 
+  /// Whether this device reaches its relay with its own token ([ownTokenRelay]).
+  bool get usesOwnRelayToken => relayUrl != null && ownTokenRelay == relayUrl && keyBytes != null;
+
+  /// The token this device presents to the relay (null: no relay, or nothing to make it
+  /// from): its own when [usesOwnRelayToken], else the machine's shared one.
+  String? get relayToken => relayTokenOf(own: usesOwnRelayToken);
+
+  /// The relay token of the given kind (null: this device cannot make it).
+  String? relayTokenOf({required bool own}) {
+    if (relayUrl == null) return null;
+    if (own) {
+      final k = keyBytes;
+      return k == null ? null : relayOwnDeviceToken(k);
+    }
+    final s = secretBytes;
+    return s == null ? null : relayDeviceToken(s);
+  }
+
   /// What the card shows under the name.
   String get address => lan.isNotEmpty ? lan.first : (relayUrl == null ? '' : Uri.parse(relayUrl!).host);
 
@@ -94,7 +126,11 @@ class Machine {
           String? alias,
           bool clearAlias = false,
           String? deviceKey,
-          bool clearDeviceKey = false}) =>
+          bool clearDeviceKey = false,
+          String? pairingProof,
+          bool clearPairingProof = false,
+          String? ownTokenRelay,
+          bool clearOwnTokenRelay = false}) =>
       Machine(
           id: id,
           label: label ?? this.label,
@@ -102,7 +138,19 @@ class Machine {
           relayUrl: clearRelay ? null : (relayUrl ?? this.relayUrl),
           secret: secret,
           alias: clearAlias ? null : (alias ?? this.alias),
-          deviceKey: clearDeviceKey ? null : (deviceKey ?? this.deviceKey));
+          deviceKey: clearDeviceKey ? null : (deviceKey ?? this.deviceKey),
+          pairingProof: clearPairingProof ? null : (pairingProof ?? this.pairingProof),
+          ownTokenRelay: clearOwnTokenRelay ? null : (ownTokenRelay ?? this.ownTokenRelay));
+
+  /// This machine with exactly [deviceKey], [pairingProof] and [ownTokenRelay] (null: none),
+  /// the rest as it is.
+  Machine withKeys({required String? deviceKey, required String? pairingProof, String? ownTokenRelay}) => copyWith(
+      deviceKey: deviceKey,
+      clearDeviceKey: deviceKey == null,
+      pairingProof: pairingProof,
+      clearPairingProof: pairingProof == null,
+      ownTokenRelay: ownTokenRelay,
+      clearOwnTokenRelay: ownTokenRelay == null);
 
   Map<String, dynamic> toJson() => {
         'id': id,
@@ -112,6 +160,8 @@ class Machine {
         'secret': secret,
         'alias': alias,
         if (deviceKey != null) 'deviceKey': deviceKey,
+        if (pairingProof != null) 'pairingProof': pairingProof,
+        if (ownTokenRelay != null) 'ownTokenRelay': ownTokenRelay,
       };
 
   static Machine? fromJson(Object? j) {
@@ -134,6 +184,9 @@ class Machine {
       secret: j['secret'] is String ? j['secret'] as String : null,
       alias: j['alias'] is String && (j['alias'] as String).trim().isNotEmpty ? (j['alias'] as String).trim() : null,
       deviceKey: j['deviceKey'] is String && (j['deviceKey'] as String).isNotEmpty ? j['deviceKey'] as String : null,
+      pairingProof:
+          j['pairingProof'] is String && (j['pairingProof'] as String).isNotEmpty ? j['pairingProof'] as String : null,
+      ownTokenRelay: j['ownTokenRelay'] is String ? j['ownTokenRelay'] as String : null,
     );
   }
 }

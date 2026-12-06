@@ -174,5 +174,16 @@ void main() {
       expect(relayHostToken(s), isNot(relayHostToken(bytes(32, 6))));
       expect(tokenHash(relayHostToken(s)), hasLength(64));
     });
+
+    test('a_device_s_own_token_comes_from_its_key_and_is_neither_the_key_nor_a_shared_token', () {
+      final key = bytes(32, 7);
+      final own = relayOwnDeviceToken(key);
+      expect(relayOwnDeviceToken(key), own);
+      expect(own, isNot(base64UrlNoPad(key)));
+      expect(own, isNot(relayDeviceToken(key)));
+      expect(own, isNot(relayHostToken(key)));
+      expect(own, isNot(relayOwnDeviceToken(bytes(32, 8))));
+      expect(tokenHash(own), hasLength(64));
+    });
   });
 }

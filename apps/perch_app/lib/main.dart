@@ -9,6 +9,7 @@ import 'package:shared_preferences/shared_preferences.dart';
 import 'src/connection/account_store.dart';
 import 'src/connection/board_file.dart';
 import 'src/connection/board_store.dart';
+import 'src/connection/host_connection.dart' show HostConnection, LinkWatch;
 import 'src/connection/machine_store.dart';
 import 'src/push/push_notes.dart';
 import 'src/push/push_service.dart';
@@ -21,9 +22,11 @@ import 'src/ui/drafts.dart';
 import 'src/ui/app_menu.dart' show appVersion;
 import 'src/ui/app_theme.dart';
 import 'src/ui/board_screen.dart';
+import 'src/ui/conversation_image.dart' show clearSharedImages;
 import 'src/ui/glass/theme.dart';
 import 'src/ui/home_screen.dart';
 import 'src/ui/intro.dart';
+import 'src/ui/machine_screens.dart';
 import 'src/ui/resumed_toast.dart';
 import 'src/ui/session_screen.dart';
 import 'src/ui/sessions_screen.dart';
@@ -61,7 +64,10 @@ Future<void> main() async {
   await boardFile.load(legacy: board);
   board.attach(boardFile);
   final updates = await createUpdateChecker();
+  // Pictures from an earlier Share as image (kept only while the share panel needed them).
+  unawaited(clearSharedImages());
   runApp(ProviderScope(overrides: [
+    linkWatchProvider.overrideWithValue(const LinkWatch()),
     deviceIdProvider.overrideWithValue(deviceId),
     boardFileProvider.overrideWithValue(boardFile),
     boardRelayProvider.overrideWith((ref) => appBoardRelayFor(ref, boardFile)),
@@ -124,6 +130,7 @@ Future<void> webMain() async {
   await boardFile.load(legacy: board);
   board.attach(boardFile);
   runApp(ProviderScope(overrides: [
+    linkWatchProvider.overrideWithValue(const LinkWatch()),
     deviceIdProvider.overrideWithValue('board-page'),
     boardFileProvider.overrideWithValue(boardFile),
     deviceNameProvider.overrideWithValue('Board page on this machine'),
@@ -199,11 +206,23 @@ class _PerchAppState extends ConsumerState<PerchApp> {
     ref.read(boardRelayProvider)?.start();
     // Each machine's relay learns this device's push token; a tap waiting for the saved
     // machines (cold start) is opened when they arrive.
-    ref.listenManual(machinesProvider, (_, machines) {
+    ref.listenManual(machinesProvider, (before, machines) {
       _push.syncMachines(machines);
+      _closeStaleScreens(machines);
+      final ids = {for (final m in machines) m.id};
+      for (final m in before ?? const <Machine>[]) {
+        if (!ids.contains(m.id)) _removedMachines.add(m.id);
+      }
+      _removedMachines.removeAll(ids); // paired again
       _openTapped();
       _askOnce(machines);
     }, fireImmediately: true);
+    // The saved machines as stored: a tap for a machine not among them is dropped (one
+    // among them waits until the list has them).
+    unawaited(ref.read(machineStoreProvider).load().then((saved) {
+      _savedMachines = {for (final m in saved) m.id};
+      _openTapped();
+    }, onError: (_) {}));
     WidgetsBinding.instance.addPostFrameCallback((_) => _openTapped());
     // A link that started the app arrives before the first screen: opened after it.
     WidgetsBinding.instance.addPostFrameCallback((_) => _openPairLink());
@@ -235,6 +254,20 @@ class _PerchAppState extends ConsumerState<PerchApp> {
 
   bool _asked = false;
 
+  /// Machines removed from the phone while the app runs.
+  final Set<String> _removedMachines = {};
+
+  /// The machine ids saved when the app started (null: not read yet).
+  Set<String>? _savedMachines;
+
+  /// Screens on a machine that was removed, or whose connection was replaced (paired
+  /// again), close.
+  void _closeStaleScreens(List<Machine> machines) {
+    final ids = {for (final m in machines) m.id};
+    final registry = ref.read(connectionsProvider);
+    MachineScreens.closeStale((c) => !ids.contains(c.machine.id) || !identical(registry.byId(c.machine.id), c));
+  }
+
   /// A machine paired before notifications existed: ask once at start.
   void _askOnce(List<Machine> machines) {
     if (_asked || machines.isEmpty) return;
@@ -248,7 +281,7 @@ class _PerchAppState extends ConsumerState<PerchApp> {
   /// Opens Add machine with a pairing link the camera opened (after the app lock).
   void _openPairLink() {
     final nav = _navigator.currentState;
-    if (nav == null || AppLock.locked.value || _pairLinks.pending.value == null) return;
+    if (nav == null || _pairLinks.pending.value == null || AppLock.engageIfDue()) return;
     final link = _pairLinks.take()!;
     nav.push(glassRoute<void>(AddMachineScreen(initialLink: link)));
   }
@@ -258,18 +291,37 @@ class _PerchAppState extends ConsumerState<PerchApp> {
   void _openTapped() {
     final PushTap? tap = _push.taps.value;
     final nav = _navigator.currentState;
-    if (tap == null || nav == null || AppLock.locked.value) return;
+    if (tap == null || nav == null || AppLock.engageIfDue()) return;
     final machine = ref.read(machinesProvider).where((m) => m.id == tap.machineId).firstOrNull;
-    if (machine == null) return; // not loaded yet: tried again when the machines arrive
+    if (machine == null) {
+      // A machine no longer on this phone (its notification was still in the tray): the
+      // tap is dropped. Otherwise the machines are not loaded yet: tried again then.
+      final saved = _savedMachines;
+      if (_removedMachines.contains(tap.machineId) || (saved != null && !saved.contains(tap.machineId))) {
+        _push.consumeTap();
+      }
+      return;
+    }
     _push.consumeTap();
     final conn = ref.read(connectionsProvider).of(machine);
-    // A button whose background send could not reach the machine: sent now, once online.
-    final action = pushActionMessage(tap);
-    if (action != null) unawaited(conn.sendWhenOnline(action));
-    nav.popUntil((r) => r.isFirst);
+    // A button whose background send could not reach the machine: sent now, once online,
+    // unless it was pressed too long ago; the owner is told when it is not sent.
+    if (pushActionMessage(tap) != null) unawaited(_sendTappedAction(conn, tap));
+    // That session is already in front: it stays as it is.
+    if (!tap.forMachine && SessionScreen.showing(machine.id, tap.sessionId)) return;
+    // What is open goes, unless it holds work closing it would lose (an upload, a half-
+    // answered card): then the session opens on top of it.
+    if (!SessionScreen.anyBusy) nav.popUntil((r) => r.isFirst);
     nav.push(glassRoute<void>(SessionsScreen(connection: conn)));
     // The machine's usage-limit notification opens the machine (its card is on top).
     if (!tap.forMachine) nav.push(glassRoute<void>(SessionScreen(connection: conn, sessionId: tap.sessionId)));
+  }
+
+  Future<void> _sendTappedAction(HostConnection conn, PushTap tap) async {
+    final note = tappedActionNote(await sendTappedAction(conn, tap), tap);
+    final overlay = toastLayer.currentState;
+    if (note == null || overlay == null || !mounted) return;
+    showResumedToast(overlay, text: note);
   }
 
   @override
@@ -279,12 +331,13 @@ class _PerchAppState extends ConsumerState<PerchApp> {
       navigatorKey: _navigator,
       debugShowCheckedModeBanner: false,
       theme: perchTheme(),
-      // On a cold start the intro plays over the first screen (not on the board page).
+      // On a cold start the intro plays over the first screen (not on the board page). The
+      // toasts sit under the lock: covered, and their buttons out of reach, while locked.
       builder: (context, child) => glassAppBuilder(
           context,
-          withToastLayer(kIsWeb
-              ? (child ?? const SizedBox())
-              : IntroGate(child: LockGate(child: child ?? const SizedBox())))),
+          kIsWeb
+              ? withToastLayer(child ?? const SizedBox())
+              : IntroGate(child: LockGate(child: withToastLayer(child ?? const SizedBox())))),
       home: widget.home,
     );
   }

@@ -51,7 +51,10 @@ class CommandStatus {
 
 class CommandInstaller {
   final String configDir;
-  CommandInstaller({required this.configDir});
+
+  /// The plugin's files (path → text); the embedded plugin unless a test gives others.
+  final Map<String, String> files;
+  CommandInstaller({required this.configDir, Map<String, String>? files}) : files = files ?? claudePluginFiles;
 
   /// `CLAUDE_CONFIG_DIR`, else `~/.claude`.
   factory CommandInstaller.fromEnvironment([Map<String, String>? env]) {
@@ -82,37 +85,85 @@ class CommandInstaller {
   String? install() {
     final skills = Directory('$configDir${_sep}skills');
     var createdSkills = !skills.existsSync();
+    final stamp = _stamp();
+    // Folders a killed install left beside the skills folder.
+    _deleteLeftovers();
+    final present = pluginDir.existsSync();
+    final marker = present ? _readMarker() : null;
+    final foreign = present && marker == null;
     String? movedAside;
     String? keptBackup;
-    if (pluginDir.existsSync()) {
-      final marker = _readMarker();
-      if (marker == null) {
+    if (marker != null) {
+      keptBackup = marker['movedAside'] is String ? marker['movedAside'] as String : null;
+      createdSkills = marker['createdSkills'] == true;
+    }
+    if (foreign) movedAside = '${backupDir.path}${_sep}skills-perch-$stamp';
+    // Written beside the skills folder first, then swapped in whole: Claude Code never loads
+    // half, and a failed write leaves the installed plugin as it was.
+    final staging = Directory('$configDir$_sep$_stagingPrefix$stamp');
+    try {
+      if (staging.existsSync()) staging.deleteSync(recursive: true);
+      for (final e in files.entries) {
+        final f = File('${staging.path}$_sep${e.key.replaceAll('/', _sep)}');
+        f.parent.createSync(recursive: true);
+        f.writeAsStringSync(e.value);
+      }
+      File('${staging.path}$_sep$perchInstallMarker').writeAsStringSync('${const JsonEncoder.withIndent('  ').convert({
+            'perch': true,
+            'version': perchPluginVersion(),
+            'movedAside': ?(movedAside ?? keptBackup),
+            if (createdSkills) 'createdSkills': true,
+          })}\n');
+    } catch (_) {
+      _deleteQuietly(staging);
+      rethrow;
+    }
+    // The swap: the folder there moves aside (a folder not Perch's into the backup, an
+    // earlier Perch install beside the skills folder), the new one moves in, then the
+    // earlier install goes. If the new one cannot move in, the old one moves back.
+    String? old;
+    if (present) {
+      if (foreign) {
         backupDir.createSync(recursive: true);
-        movedAside = '${backupDir.path}${_sep}skills-perch-${_stamp()}';
-        pluginDir.renameSync(movedAside);
+        old = movedAside;
       } else {
-        keptBackup = marker['movedAside'] is String ? marker['movedAside'] as String : null;
-        createdSkills = marker['createdSkills'] == true;
-        pluginDir.deleteSync(recursive: true);
+        old = '$configDir$_sep$_oldPrefix$stamp';
+      }
+      try {
+        pluginDir.renameSync(old!);
+      } catch (_) {
+        _deleteQuietly(staging);
+        rethrow;
       }
     }
-    // Written beside the skills folder, then moved in whole: Claude Code never loads half.
-    final staging = Directory('$configDir$_sep.perch-staging-${_stamp()}');
-    if (staging.existsSync()) staging.deleteSync(recursive: true);
-    for (final e in claudePluginFiles.entries) {
-      final f = File('${staging.path}$_sep${e.key.replaceAll('/', _sep)}');
-      f.parent.createSync(recursive: true);
-      f.writeAsStringSync(e.value);
+    try {
+      skills.createSync(recursive: true);
+      staging.renameSync(pluginDir.path);
+    } catch (_) {
+      if (old != null) Directory(old).renameSync(pluginDir.path);
+      _deleteQuietly(staging);
+      rethrow;
     }
-    File('${staging.path}$_sep$perchInstallMarker').writeAsStringSync('${const JsonEncoder.withIndent('  ').convert({
-          'perch': true,
-          'version': perchPluginVersion(),
-          'movedAside': ?(movedAside ?? keptBackup),
-          if (createdSkills) 'createdSkills': true,
-        })}\n');
-    skills.createSync(recursive: true);
-    staging.renameSync(pluginDir.path);
+    if (old != null && !foreign) _deleteQuietly(Directory(old));
     return movedAside;
+  }
+
+  static const _stagingPrefix = '.perch-staging-';
+  static const _oldPrefix = '.perch-old-';
+
+  void _deleteQuietly(Directory d) {
+    try {
+      if (d.existsSync()) d.deleteSync(recursive: true);
+    } catch (_) {}
+  }
+
+  void _deleteLeftovers() {
+    final c = Directory(configDir);
+    if (!c.existsSync()) return;
+    for (final e in c.listSync()) {
+      final name = e.path.split(RegExp(r'[\\/]')).last;
+      if (e is Directory && (name.startsWith(_stagingPrefix) || name.startsWith(_oldPrefix))) _deleteQuietly(e);
+    }
   }
 
   /// Removes the plugin and puts back the folder install moved aside. A folder that is not

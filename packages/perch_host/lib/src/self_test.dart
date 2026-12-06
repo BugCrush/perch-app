@@ -206,16 +206,20 @@ class SelfTester {
   }
 
   Future<SelfTestOutcome> _run() async {
-    final v = tracker.version;
     if (!console.supported) {
       const why = 'The self-test needs a terminal Perch can operate (Windows, or Terminal.app on a Mac).';
       tracker.selfTestUnsupported(why);
       return const SelfTestOutcome(ran: false, passed: false, reason: why);
     }
+    tracker.selfTestStarted();
+    // The version installed now (the stored one may be up to half an hour old): the result
+    // is filed under it.
+    await tracker.refreshVersion(force: true);
+    final v = tracker.version;
     if (v == null) {
+      tracker.selfTestStopped();
       return const SelfTestOutcome(ran: false, passed: false, reason: 'The Claude Code version is not known.');
     }
-    tracker.selfTestStarted();
     final steps = <String>[];
     String? lastScreen;
     int? pid;
@@ -356,9 +360,19 @@ class SelfTester {
       _say(steps, 'failed: $e');
       outcome = SelfTestOutcome(ran: true, passed: false, reason: '$e', evidence: _evidence(steps, lastScreen));
     } finally {
-      await _close(pid, steps);
-      _removePlanFile(runClaudeId);
-      await _empty();
+      // Cleaning up must never keep the run from finishing (it would show as running for
+      // good): each step on its own.
+      try {
+        await _close(pid, steps);
+      } catch (_) {}
+      try {
+        _removePlanFile(runClaudeId);
+      } catch (_) {}
+      try {
+        await _empty();
+      } catch (e) {
+        _say(steps, 'could not empty $folder: $e');
+      }
     }
     tracker.selfTestFinished(version: v, passed: outcome.passed, reason: outcome.reason, evidence: outcome.evidence);
     return outcome;
@@ -603,7 +617,14 @@ class SelfTester {
     for (var attempt = 0; attempt < 5; attempt++) {
       if (!dir.existsSync()) return;
       var left = false;
-      for (final e in dir.listSync()) {
+      List<FileSystemEntity> entries;
+      try {
+        entries = dir.listSync();
+      } on FileSystemException {
+        entries = const [];
+        left = true; // cannot be read now (in use, no permission): try again in a moment
+      }
+      for (final e in entries) {
         try {
           e.deleteSync(recursive: true);
         } catch (_) {

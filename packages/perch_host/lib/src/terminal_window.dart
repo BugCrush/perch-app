@@ -1,6 +1,7 @@
 // Opens a visible terminal window on the machine running interactive `claude`.
 import 'dart:io';
 
+import 'old_host_window.dart' show closeFinishedWindowScript, closeFinishedWindows;
 import 'state_dir.dart';
 
 /// What to run in a new terminal window.
@@ -81,12 +82,17 @@ String terminalAppCommand(TerminalLaunch l, {Map<String, String> extraEnv = cons
 /// The variable an account's token travels in.
 const _tokenVariable = 'CLAUDE_CODE_OAUTH_TOKEN';
 
+/// Runs a helper program (as [Process.run]).
+typedef TerminalRunner = Future<ProcessResult> Function(String executable, List<String> args);
+
+Future<ProcessResult> _run(String executable, List<String> args) => Process.run(executable, args);
+
 /// Writes a shell file (owner-only) in [runDir] that exports [token] and deletes itself.
-Future<String> writeTokenSourceFile(String token, String runDir) async {
+Future<String> writeTokenSourceFile(String token, String runDir, {TerminalRunner run = _run}) async {
   Directory(runDir).createSync(recursive: true);
-  await Process.run('chmod', ['700', runDir]);
+  await run('chmod', ['700', runDir]);
   final f = File('$runDir/account-${DateTime.now().microsecondsSinceEpoch}.sh')..writeAsStringSync('');
-  await Process.run('chmod', ['600', f.path]);
+  await run('chmod', ['600', f.path]);
   f.writeAsStringSync('export $_tokenVariable=${shellQuote(token)}\nrm -f -- ${shellQuote(f.path)}\n', flush: true);
   return f.path;
 }
@@ -101,7 +107,7 @@ end run
 
 /// macOS: a new Terminal.app window in [TerminalLaunch.cwd] running `claude`. The window
 /// stays open after Claude Code exits (the shell remains), as `cmd /k` on Windows.
-Future<void> openTerminalAppWindow(TerminalLaunch l) async {
+Future<void> openTerminalAppWindow(TerminalLaunch l, {TerminalRunner run = _run, String? runDir}) async {
   if (!Platform.isMacOS) throw UnsupportedError('No terminal window on this platform.');
   // Only what the host itself adds for Claude Code; the window's shell has the owner's own
   // environment.
@@ -111,29 +117,48 @@ Future<void> openTerminalAppWindow(TerminalLaunch l) async {
   };
   final token = l.environment[_tokenVariable];
   final source = token != null && token != Platform.environment[_tokenVariable]
-      ? await writeTokenSourceFile(token, '${stateDirectory()}/run')
+      ? await writeTokenSourceFile(token, runDir ?? '${stateDirectory()}/run', run: run)
       : null;
-  final r = await Process.run(
-      '/usr/bin/osascript', ['-e', terminalAppOpenScript, terminalAppCommand(l, extraEnv: extra, sourceFile: source)]);
+  ProcessResult? r;
+  try {
+    r = await run(
+        '/usr/bin/osascript', ['-e', terminalAppOpenScript, terminalAppCommand(l, extraEnv: extra, sourceFile: source)]);
+  } finally {
+    // No window, no shell to read and delete the token file: it goes now.
+    if (source != null && r?.exitCode != 0) {
+      try {
+        File(source).deleteSync();
+      } catch (_) {}
+    }
+  }
   if (r.exitCode != 0) throw StateError('Terminal could not open a window: ${'${r.stderr}'.trim()}');
 }
 
-/// macOS: closes the Terminal.app windows on [tty] whose shell has ended ("Process
-/// completed"; Terminal keeps them open by default). Elsewhere nothing.
-Future<void> closeFinishedTerminalWindow(String tty) async {
-  if (!Platform.isMacOS) return;
-  const script = r'''
-on run argv
-  tell application "Terminal"
-    repeat with w in (every window whose tty of selected tab is (item 1 of argv))
-      if busy of selected tab of w is false then close w
-    end repeat
-  end tell
-end run
-''';
+/// Deletes files holding secrets that a step left in the host's run folder [runDir]: token
+/// files a Terminal window never read (`account-*.sh`) and setup-token logs
+/// (`setup-*.log`). Run at host start, when nothing can still need them.
+void removeLeftoverSecretFiles(String runDir) {
+  final dir = Directory(runDir);
+  if (!dir.existsSync()) return;
+  final secret = RegExp(r'^(account-.*\.sh|setup-.*\.log)$');
   try {
-    await Process.run('/usr/bin/osascript', ['-e', script, tty]);
+    for (final f in dir.listSync().whereType<File>()) {
+      if (secret.hasMatch(f.uri.pathSegments.last)) {
+        try {
+          f.deleteSync();
+        } catch (_) {}
+      }
+    }
   } catch (_) {}
+}
+
+/// macOS: closes the Terminal.app windows on [tty] whose shell has ended ("Process
+/// completed"; Terminal keeps them open by default): not busy, no process left, and with a
+/// [title] its name must contain it (checked in one AppleScript run,
+/// [closeFinishedWindowScript]). Elsewhere nothing.
+Future<void> closeFinishedTerminalWindow(String tty, {String title = ''}) async {
+  if (!Platform.isMacOS) return;
+  await closeFinishedWindows(tty, title: title);
 }
 
 /// The terminal device of process [pid] (`/dev/ttys004`), or null (Windows, or none).

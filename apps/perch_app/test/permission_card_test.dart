@@ -29,7 +29,10 @@ void main() {
 
   Future<void> show(WidgetTester tester, PromptRequest p) async {
     answers = [];
-    await tester.pumpWidget(glassApp(GlassScaffold(child: ListView(children: [PermissionCard(prompt: p, onAnswer: answers.add)]))));
+    await tester.pumpWidget(glassApp(GlassScaffold(child: ListView(children: [PermissionCard(prompt: p, onAnswer: (a) {
+      answers.add(a);
+      return true;
+    })]))));
     await tester.pumpAndSettle();
   }
 

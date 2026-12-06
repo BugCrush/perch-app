@@ -111,6 +111,23 @@ void main() {
     expect(Directory('${state.path}${sep}releases$sep.download-9.8.7').existsSync(), isFalse);
   }, skip: supported && shell() != null ? false : 'Windows and macOS on Apple Silicon only');
 
+  test('a_state_folder_with_letters_outside_the_code_page_installs_too', () async {
+    // %APPDATA% holds the Windows account's name (Cyrillic, Chinese, …). Git Bash puts its
+    // MinGW curl first on PATH, and it, like Windows' tar.exe, opens files named on its
+    // command line in the ANSI code page: such a folder failed every download.
+    await publish();
+    state = Directory('${tmp.path}${sep}stäte фото');
+    final log = await runSetup(env: {
+      'PERCH_STATE_DIR': state.path,
+      if (Platform.isWindows)
+        'PATH': r'C:\Program Files\Git\mingw64\bin;C:\Program Files\Git\usr\bin;C:\Windows\System32',
+    });
+    expect(log, contains('Unpacked into'));
+    final out = '${state.path}${sep}releases${sep}9.8.7';
+    expect(File('$out$sep${Platform.isWindows ? 'perch_host.exe' : 'perch_host'}').readAsStringSync(), 'fake host');
+    expect(File('$out${sep}board${sep}index.html').existsSync(), isTrue);
+  }, skip: supported && shell() != null ? false : 'Windows and macOS on Apple Silicon only');
+
   test('the_release_repository_comes_from_plugin_json_unless_overridden', () async {
     await publish();
     File('${plugin.path}$sep.claude-plugin${sep}plugin.json').writeAsStringSync(
@@ -128,6 +145,91 @@ void main() {
     expect(log, contains('does not match'));
     expect(Directory('${state.path}${sep}releases${sep}9.8.7').existsSync(), isFalse);
   }, skip: supported && shell() != null ? false : 'Windows and macOS on Apple Silicon only');
+
+  test('a_folder_in_use_is_never_half_deleted_and_setup_runs_from_it', () async {
+    // The same release runs from its folder (no `installed` marker: an earlier run was cut
+    // short). Windows cannot move or delete a running host's folder; on the Mac the folder is
+    // made immutable to play that.
+    await publish();
+    final out = '${state.path}${sep}releases${sep}9.8.7';
+    final exe = Platform.isWindows ? 'perch_host.exe' : 'perch_host';
+    File('$out$sep$exe')
+      ..createSync(recursive: true)
+      ..writeAsStringSync('running host');
+    File('$out${sep}board${sep}index.html')
+      ..createSync(recursive: true)
+      ..writeAsStringSync('<html>running</html>');
+    final locked = Platform.isMacOS
+        ? await Process.run('chflags', ['uchg', out])
+        : null;
+    addTearDown(() async {
+      if (Platform.isMacOS) await Process.run('chflags', ['-R', 'nouchg', state.path]);
+    });
+    if (locked != null && locked.exitCode != 0) {
+      markTestSkipped('chflags failed: ${locked.stderr}');
+      return;
+    }
+    if (Platform.isWindows) {
+      markTestSkipped('needs a running host to hold the folder (live Windows check)');
+      return;
+    }
+    final log = await runSetup();
+    expect(File('$out${sep}board${sep}index.html').readAsStringSync(), '<html>running</html>',
+        reason: 'nothing of the running copy is deleted');
+    expect(File('$out$sep$exe').readAsStringSync(), 'running host');
+    expect(log, contains('keeping that copy'));
+    expect(log, isNot(contains('Unpacked into')));
+    expect(log, contains('Dry run: would run $out$sep$exe setup'.replaceAll(sep, '/')));
+    expect(Directory('$out.new').existsSync(), isFalse);
+    expect(Directory('${state.path}${sep}releases$sep.download-9.8.7').existsSync(), isFalse);
+  }, skip: supported && shell() != null ? false : 'Windows and macOS on Apple Silicon only');
+
+  test('a_release_replaces_an_existing_folder_of_the_same_version_whole', () async {
+    await publish();
+    final out = '${state.path}${sep}releases${sep}9.8.7';
+    File('$out${sep}stale.txt')
+      ..createSync(recursive: true)
+      ..writeAsStringSync('old');
+    final log = await runSetup();
+    expect(log, contains('Unpacked into'));
+    expect(File('$out${sep}stale.txt').existsSync(), isFalse);
+    expect(File('$out${sep}board${sep}index.html').existsSync(), isTrue);
+    expect(Directory('$out.old').existsSync(), isFalse);
+  }, skip: supported && shell() != null ? false : 'Windows and macOS on Apple Silicon only');
+
+  test('an_older_plugin_never_installs_its_release_over_a_newer_one', () async {
+    await publish();
+    Directory(state.path).createSync(recursive: true);
+    for (final newer in ['9.9.0', '9.8.10', '10.0.0']) {
+      File('${state.path}${sep}autostart.json').writeAsStringSync('{"setup": {"exe": "x", "release": "$newer"}}');
+      await runSetup();
+      expect(requests, isEmpty, reason: 'autostart runs $newer');
+    }
+    File('${state.path}${sep}autostart.json').writeAsStringSync('{"setup": {"exe": "x", "release": "9.8.7"}}');
+    await runSetup();
+    expect(requests, isNotEmpty, reason: 'the same version (not marked installed) is set up again');
+  }, skip: supported && shell() != null ? false : 'Windows and macOS on Apple Silicon only');
+
+  test('a_lock_left_by_a_killed_setup_is_taken_over_at_once_a_live_one_is_respected', () async {
+    await publish();
+    final lock = Directory('${state.path}${sep}releases$sep.lock')..createSync(recursive: true);
+    // A live setup (this test's own process id stands in).
+    File('${lock.path}${sep}pid').writeAsStringSync('$pid\n');
+    await runSetup();
+    expect(requests, isEmpty);
+    // Just taken, no id yet: respected too.
+    File('${lock.path}${sep}pid').deleteSync();
+    await runSetup();
+    expect(requests, isEmpty);
+    // Killed: its process is gone.
+    final gone = await Process.start(shell()!, ['-c', 'exit 0']);
+    await gone.exitCode;
+    File('${lock.path}${sep}pid').writeAsStringSync('${gone.pid}\n');
+    final log = await runSetup();
+    expect(requests, isNotEmpty);
+    expect(log, contains('Unpacked into'));
+    expect(lock.existsSync(), isFalse, reason: 'released again');
+  }, skip: supported && shell() != null && !Platform.isWindows ? false : 'macOS (Git Bash pids differ from Windows pids)');
 
   test('nothing_is_downloaded_when_installed_on_a_developer_machine_or_turned_off', () async {
     await publish();

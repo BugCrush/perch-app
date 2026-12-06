@@ -1,4 +1,4 @@
-import { env, runInDurableObject, SELF } from "cloudflare:test";
+import { env, runDurableObjectAlarm, runInDurableObject, SELF } from "cloudflare:test";
 import { describe, expect, it } from "vitest";
 
 import type { RelayAdmin } from "../src/admin";
@@ -39,10 +39,11 @@ async function strictMachine(opts: { reportEvery?: number } = {}): Promise<strin
   return mid;
 }
 
-async function check(mid: string, code?: string): Promise<Response> {
+async function check(mid: string, code?: string, extra: Record<string, string> = {}): Promise<Response> {
   const headers: Record<string, string> = {
     Authorization: `Bearer ${HOST_TOKEN}`,
     "X-Perch-Device-Token-Hash": await sha256Hex(DEVICE_TOKEN),
+    ...extra,
   };
   if (code) headers["X-Perch-Invite"] = code;
   return SELF.fetch(`https://relay.test/m/${mid}/check`, { headers });
@@ -92,6 +93,25 @@ describe("invites", () => {
     expect(list.invites.find((i) => i.id === inv.id)).toMatchObject({ revoked: true, used: 1 });
   });
 
+  it("a machine id replaced after forget-devices hands its slot to the new id when the host proves it had the old one", async () => {
+    const inv = await invite("Robin", { machines: 1 });
+    const old = await strictMachine();
+    expect((await check(old, inv.code)).status).toBe(200);
+    const next = await strictMachine();
+    const replaces = (token: string, id = old) => ({ "X-Perch-Replaces": id, "X-Perch-Replaces-Token": token });
+    // A wrong old token proves nothing: the invite is full.
+    expect(await (await check(next, inv.code, replaces("not-the-old-token"))).json()).toEqual({ error: "inviteFull" });
+    const r = await check(next, inv.code, replaces(HOST_TOKEN));
+    expect(r.status).toBe(200);
+    // The old id is retired; the invite still counts one machine.
+    expect(await (await check(old)).json()).toEqual({ error: "machineReplaced" });
+    const list = (await (await admin("GET", "invites")).json()) as { invites: { id: string; used: number }[] };
+    expect(list.invites.find((i) => i.id === inv.id)!.used).toBe(1);
+    // Without the code it is not let in either.
+    const third = await strictMachine();
+    expect(await (await check(third, undefined, replaces(HOST_TOKEN, next))).json()).toEqual({ error: "inviteRequired" });
+  });
+
   it("machines registered before invites (the owner's) are exempt", async () => {
     const mid = newMachineId(); // invites off
     expect(await (await check(mid)).json()).toEqual({ ok: true, exempt: true });
@@ -121,5 +141,27 @@ describe("shared pool", () => {
     const u = await SELF.fetch(`https://relay.test/m/${o}/usage`, { headers: { Authorization: `Bearer ${HOST_TOKEN}` } });
     expect(await u.json()).toMatchObject({ exempt: true, pool: { shut: true, limit: 1_200_000 } });
     await runInDurableObject(adminStub(), (_i, state) => state.storage.put(`pool:${new Date().toISOString().slice(0, 10)}`, 0));
+  });
+
+  it("a machine that found the pool used up remembers it after sleeping, and keeps units it has not reported", async () => {
+    const friend = await invite("Lee");
+    const f = await strictMachine({ reportEvery: 1 });
+    expect((await check(f, friend.code)).status).toBe(200);
+    const day = `pool:${new Date().toISOString().slice(0, 10)}`;
+    await runInDurableObject(adminStub(), (_i, state) => state.storage.put(day, 1_199_990));
+    await check(f);
+    expect(await (await check(f)).json()).toEqual({ error: "poolUsedUp" });
+    await runInDurableObject(adminStub(), (_i, state) => state.storage.put(day, 0));
+    // Asleep and woken: it does not ask the pool again for another thousand units.
+    await runInDurableObject(machine(f), (i: MachineRelay) => {
+      i.forgetForTest();
+      i.reportEvery = 1000;
+    });
+    expect(await (await check(f)).json()).toEqual({ error: "poolUsedUp" });
+    // Units below the report threshold are kept across a sleep.
+    await runDurableObjectAlarm(machine(f));
+    await runInDurableObject(machine(f), (i: MachineRelay) => i.forgetForTest());
+    const kept = await runInDurableObject(machine(f), (_i, state) => state.storage.get<number>("unreported"));
+    expect(kept).toBeGreaterThanOrEqual(20);
   });
 });

@@ -9,6 +9,7 @@
 //                 written), the list again with every item ticked, an answer ending in a
 //                 "## Report" section, result
 //   a set_model control request (Perch's Model…) is answered with success at any time
+//                 (FAKE_CLAUDE_SET_MODEL=error:<text>: with that error; =silent: never)
 //   malformed  -> a permission request without tool_name, then echoes
 //   anything else (and "echo") -> "echo: <text>" + result for every user message
 // Also `auth status --json` and `setup-token` (see authStatus, setupToken).
@@ -182,7 +183,11 @@ Future<void> setupToken(Map<String, String> env) async {
 Future<void> main(List<String> args) async {
   final env = Platform.environment;
   final argsFile = env['FAKE_CLAUDE_ARGS_FILE'];
-  if (argsFile != null) File(argsFile).writeAsStringSync('${args.join('\n')}\n');
+  if (argsFile != null) {
+    // Whole or not at all: tests wait for the file to exist, then read it.
+    final tmp = File('$argsFile.$pid.tmp')..writeAsStringSync('${args.join('\n')}\n');
+    tmp.renameSync(argsFile);
+  }
   if (args.length >= 2 && args[0] == 'auth' && args[1] == 'status') return authStatus(env);
   if (args.isNotEmpty && args.first == 'setup-token') return setupToken(env);
   // Which token (SYNTHETIC in tests) the session runs with.
@@ -201,9 +206,13 @@ Future<void> main(List<String> args) async {
         final j = jsonDecode(l);
         if (j is Map<String, dynamic>) {
           if (j['type'] == 'control_request' && j['request']?['subtype'] == 'set_model') {
+            final how = env['FAKE_CLAUDE_SET_MODEL'] ?? '';
+            if (how == 'silent') continue;
             emit({
               'type': 'control_response',
-              'response': {'subtype': 'success', 'request_id': j['request_id']}
+              'response': how.startsWith('error:')
+                  ? {'subtype': 'error', 'request_id': j['request_id'], 'error': how.substring(6)}
+                  : {'subtype': 'success', 'request_id': j['request_id']}
             });
             continue;
           }
@@ -258,7 +267,15 @@ Future<void> main(List<String> args) async {
     exit(3);
   }
 
-  if (text.contains('question')) {
+  if (text.contains('withdraw')) {
+    // Claude Code asks, then withdraws the request itself (the turn goes on); the turn
+    // ends only with the next user message.
+    final rid = request('Write', {'file_path': 'notes.txt', 'content': 'hello'});
+    emit({'type': 'control_cancel_request', 'request_id': rid});
+    final more = await nextUser();
+    if (more == null) exit(0);
+    result('withdrawn');
+  } else if (text.contains('question')) {
     final rid = request('AskUserQuestion', {
       'questions': [
         {

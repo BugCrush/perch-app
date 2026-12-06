@@ -1,10 +1,10 @@
-// The permission, plan and trust-this-folder cards on glass. Each answers once; the session
-// screen builds it afresh (a new key) when the host could not use the answer.
+// The permission, plan and trust-this-folder cards on glass. Each answers once (its
+// onAnswer returns false when the answer could not go out: the card stays usable); the
+// session screen builds it afresh (a new key) when the host could not use the answer.
 import 'package:flutter/widgets.dart';
-import 'package:flutter_markdown/flutter_markdown.dart';
 import 'package:perch_protocol/perch_protocol.dart';
 
-import '../conversation.dart' show glassMarkdown, prettyJson;
+import '../conversation.dart' show GlassMarkdownBody, glassMarkdown, prettyJson;
 import '../glass/mosaic.dart';
 import '../glass/widgets.dart';
 
@@ -16,7 +16,7 @@ const _shellTools = {'Bash', 'PowerShell'};
 /// A permission request: exactly what Claude wants to run, with Claude Code's choices.
 class PermissionCard extends StatefulWidget {
   final PromptRequest prompt;
-  final void Function(PermissionAnswer) onAnswer;
+  final bool Function(PermissionAnswer) onAnswer;
   const PermissionCard({super.key, required this.prompt, required this.onAnswer});
 
   @override
@@ -36,8 +36,7 @@ class _PermissionCardState extends State<PermissionCard> {
 
   void _answer(PermissionAnswer a) {
     if (_done) return;
-    setState(() => _done = true);
-    widget.onAnswer(a);
+    if (widget.onAnswer(a)) setState(() => _done = true);
   }
 
   Widget _body() {
@@ -119,7 +118,7 @@ class _PermissionCardState extends State<PermissionCard> {
 /// A plan to approve, or to send back with what should change.
 class PlanCard extends StatefulWidget {
   final PromptRequest prompt;
-  final void Function(PlanAnswer) onAnswer;
+  final bool Function(PlanAnswer) onAnswer;
   const PlanCard({super.key, required this.prompt, required this.onAnswer});
 
   @override
@@ -141,8 +140,7 @@ class _PlanCardState extends State<PlanCard> {
 
   void _answer(PlanAnswer a) {
     if (_done) return;
-    setState(() => _done = true);
-    widget.onAnswer(a);
+    if (widget.onAnswer(a)) setState(() => _done = true);
   }
 
   void _sendFeedback() {
@@ -161,7 +159,7 @@ class _PlanCardState extends State<PlanCard> {
     return GlassPanel(caption: 'A PLAN TO APPROVE', children: [
       ConstrainedBox(
         constraints: const BoxConstraints(maxHeight: 260),
-        child: SingleChildScrollView(child: MarkdownBody(data: plan is String ? plan : '', styleSheet: _sheet)),
+        child: SingleChildScrollView(child: GlassMarkdownBody(data: plan is String ? plan : '', styleSheet: _sheet)),
       ),
       const SizedBox(height: 14),
       if (_feedbackOpen) ...[
@@ -194,7 +192,7 @@ class _PlanCardState extends State<PlanCard> {
 /// Claude Code asks whether to trust a folder before it starts working there.
 class TrustCard extends StatefulWidget {
   final PromptRequest prompt;
-  final void Function(PermissionAnswer) onAnswer;
+  final bool Function(PermissionAnswer) onAnswer;
   const TrustCard({super.key, required this.prompt, required this.onAnswer});
 
   @override
@@ -206,8 +204,7 @@ class _TrustCardState extends State<TrustCard> {
 
   void _answer(bool allow) {
     if (_done) return;
-    setState(() => _done = true);
-    widget.onAnswer(PermissionAnswer(allow: allow));
+    if (widget.onAnswer(PermissionAnswer(allow: allow))) setState(() => _done = true);
   }
 
   @override

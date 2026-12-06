@@ -7,6 +7,7 @@ import 'dart:convert';
 import 'dart:io';
 
 import 'package:perch_host/src/host_state.dart';
+import 'package:perch_host/src/release_setup.dart';
 import 'package:perch_host/src/server.dart';
 import 'package:perch_host/src/session_manager.dart';
 import 'package:test/test.dart';
@@ -101,5 +102,27 @@ void main() {
     expect(manager.quiet, isTrue);
     await Future<void>.delayed(const Duration(milliseconds: 300));
     expect(switched, 1, reason: 'once');
+  });
+
+  test('a_switch_that_did_not_happen_can_be_asked_for_again', () async {
+    // onSwitch returned: the host did not switch (the new build did not run, say).
+    expect((await call('/control?action=switch-when-idle', menu: false, control: true)).status, 200);
+    await Future<void>.delayed(const Duration(milliseconds: 300));
+    expect(switched, 1);
+    // The next release's setup asks again: this host must still listen.
+    expect((await call('/control?action=switch-when-idle', menu: false, control: true)).status, 200);
+    await Future<void>.delayed(const Duration(milliseconds: 300));
+    expect(switched, 2);
+  });
+
+  test('setup_reads_the_running_hosts_version_and_whether_it_switches_by_itself', () async {
+    final st = await runningHostStatus(port);
+    expect(st?['version'], hostVersion);
+    expect(st?['switches'], isTrue);
+    // Nothing listening: null.
+    final free = await ServerSocket.bind(InternetAddress.loopbackIPv4, 0);
+    final freePort = free.port;
+    await free.close();
+    expect(await runningHostStatus(freePort), isNull);
   });
 }

@@ -56,6 +56,10 @@ class TerminalSessions implements TaskSessions {
   @override
   SessionSummary? summaryOf(String sessionId) => sessionId == 'term-1' ? summary : null;
   @override
+  int get listingMark => 0;
+  @override
+  bool listedSince(int mark) => false;
+  @override
   List<ConversationEvent> eventsOf(String sessionId) => sessionId == 'term-1' ? List.of(log) : const [];
   @override
   Stream<SessionSummary> get sessionUpdates => _updates.stream;

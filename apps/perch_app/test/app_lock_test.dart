@@ -8,7 +8,9 @@ import 'package:perch_app/main.dart';
 import 'package:perch_app/src/connection/machine_store.dart';
 import 'package:perch_app/src/push/push_notes.dart';
 import 'package:perch_app/src/state/providers.dart';
-import 'package:perch_app/src/ui/add_machine_screen.dart' show qrScannerProvider;
+import 'package:flutter/services.dart';
+import 'package:perch_app/src/connection/pair_links.dart';
+import 'package:perch_app/src/ui/add_machine_screen.dart' show AddMachineScreen, qrScannerProvider;
 import 'package:perch_app/src/ui/app_lock.dart';
 import 'package:perch_app/src/ui/glass/widgets.dart' show GlassToggle;
 import 'package:perch_app/src/ui/home_screen.dart';
@@ -28,11 +30,17 @@ class FakeAuth implements Authenticator {
 
   /// Set: the next check waits for it.
   Completer<bool>? pending;
+
+  /// Set: reading whether the phone has a screen lock waits for it.
+  Completer<void>? refreshing;
   @override
-  Future<void> refresh() async {}
+  Future<void> refresh() async => refreshing?.future;
+  /// The reason the last check named.
+  String? lastReason;
   @override
-  Future<bool> authenticate() async {
+  Future<bool> authenticate({String reason = 'Unlock Perch'}) async {
     asked++;
+    lastReason = reason;
     final p = pending;
     if (p != null) return p.future;
     return answer;
@@ -199,5 +207,117 @@ void main() {
     expect(push.tapNotifier.value, isNull);
     expect(find.byType(SessionScreen), findsOneWidget);
     await tester.runAsync(() => eventually(() => channels.last.messages.whereType<Interrupt>().isNotEmpty));
+  });
+
+  /// Away for [away]: the app is in the background now (call [comeBack] to return).
+  void goAway(WidgetTester tester, Duration away) {
+    tester.binding.handleAppLifecycleStateChanged(AppLifecycleState.inactive);
+    tester.binding.handleAppLifecycleStateChanged(AppLifecycleState.hidden);
+    tester.binding.handleAppLifecycleStateChanged(AppLifecycleState.paused);
+    now = now.add(away);
+  }
+
+  void comeBack(WidgetTester tester) {
+    tester.binding.handleAppLifecycleStateChanged(AppLifecycleState.hidden);
+    tester.binding.handleAppLifecycleStateChanged(AppLifecycleState.inactive);
+    tester.binding.handleAppLifecycleStateChanged(AppLifecycleState.resumed);
+  }
+
+  /// The phone's camera hands Perch a pairing link (Android's onNewIntent).
+  Future<void> cameraLink(WidgetTester tester, String link) async {
+    await tester.binding.defaultBinaryMessenger.handlePlatformMessage(
+        PairLinks.channel.name, PairLinks.channel.codec.encodeMethodCall(MethodCall('link', link)), (_) {});
+  }
+
+  testWidgets('back after the lock time: covered at once, before the phone is asked about its screen lock',
+      (tester) async {
+    SharedPreferences.setMockInitialValues({});
+    await pumpApp(tester);
+    expect(locked(), findsNothing);
+    auth.refreshing = Completer<void>();
+    auth.pending = Completer<bool>();
+    goAway(tester, const Duration(minutes: 10));
+    comeBack(tester);
+    await tester.pump();
+    expect(locked(), findsOneWidget, reason: 'no frame of the app shows while the phone is asked');
+    auth.refreshing!.complete();
+    await tester.pump();
+    await tester.pump();
+    expect(auth.asked, 2);
+    auth.pending!.complete(true);
+    await tester.pumpAndSettle();
+    expect(locked(), findsNothing);
+  });
+
+  testWidgets('a pairing link that arrives before the app is back waits for the unlock', (tester) async {
+    SharedPreferences.setMockInitialValues({});
+    await pumpApp(tester);
+    expect(locked(), findsNothing);
+    auth.pending = Completer<bool>();
+    goAway(tester, const Duration(minutes: 10));
+    // Android hands the link over (onNewIntent) before the app is resumed.
+    await cameraLink(tester, PairingLink.parse(testLink(name: 'Camera box'))!.qrText);
+    await tester.pump();
+    expect(find.byType(AddMachineScreen), findsNothing, reason: 'not past the lock');
+    expect(AppLock.locked.value, isTrue);
+    comeBack(tester);
+    await tester.pumpAndSettle();
+    expect(locked(), findsOneWidget);
+    expect(find.byType(AddMachineScreen), findsNothing);
+    expect(push.paired, isEmpty);
+    auth.pending!.complete(true);
+    await tester.pumpAndSettle();
+    await tester.runAsync(() => pump(50));
+    await tester.pumpAndSettle();
+    expect(locked(), findsNothing);
+    expect(push.paired, ['mid-1'], reason: 'paired once unlocked');
+  });
+
+  testWidgets('a pairing link for a machine already saved asks before it replaces it', (tester) async {
+    SharedPreferences.setMockInitialValues({
+      MachineStore.key: jsonEncode([testMachine(id: 'mid-1', label: 'Desk').toJson()])
+    });
+    await pumpApp(tester);
+    await cameraLink(tester, PairingLink.parse(testLink(id: 'mid-1', name: 'Desk'))!.qrText);
+    await tester.pumpAndSettle();
+    expect(find.text('Pair with Desk again?'), findsOneWidget);
+    await tapButton(tester, 'Cancel');
+    expect(find.byType(AddMachineScreen), findsOneWidget, reason: 'nothing paired');
+    expect(push.paired, isEmpty);
+    await tester.tap(button('Pair'));
+    await tester.pumpAndSettle();
+    expect(find.text('Pair with Desk again?'), findsOneWidget);
+    await tapButton(tester, 'Pair again');
+    await tester.runAsync(() => pump(50));
+    await tester.pumpAndSettle();
+    expect(push.paired, ['mid-1']);
+    expect(find.byType(AddMachineScreen), findsNothing);
+  });
+
+  testWidgets('a resumed-session toast stays under the lock, and its Stop cannot be pressed', (tester) async {
+    SharedPreferences.setMockInitialValues({
+      MachineStore.key: jsonEncode([testMachine(id: 'mid-desk', label: 'Desk').toJson()])
+    });
+    await pumpApp(tester);
+    channels.last.send(welcome);
+    channels.last.send(Sessions(sessions: [summary('s1', name: 'Docs', state: SessionState.working)]));
+    await tester.runAsync(() => pump(50));
+    auth.pending = Completer<bool>();
+    goAway(tester, const Duration(minutes: 10));
+    comeBack(tester);
+    await tester.pump();
+    expect(locked(), findsOneWidget);
+    channels.last.send(const ResumeReport(sessionId: 's1', sessionName: 'Docs', changed: true, text: 'Resumed without the subagent'));
+    await tester.runAsync(() => pump(50));
+    await tester.pump(const Duration(milliseconds: 500));
+    await tester.pump(const Duration(milliseconds: 600)); // slid in
+    expect(find.byKey(const ValueKey('toast-stop')), findsOneWidget);
+    expect(find.byKey(const ValueKey('toast-stop')).hitTestable(), findsNothing);
+    await tester.tap(find.byKey(const ValueKey('toast-stop')), warnIfMissed: false);
+    await tester.runAsync(() => pump(50));
+    expect(channels.last.messages.whereType<Interrupt>(), isEmpty);
+    auth.pending!.complete(true);
+    await tester.pump(const Duration(seconds: 16));
+    await tester.pumpAndSettle();
   });
 }

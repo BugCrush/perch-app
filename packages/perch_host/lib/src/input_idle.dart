@@ -90,15 +90,46 @@ InputIdleReader inputIdleReader({String? os, IdleCommandRunner? run}) {
 /// moments is not taken for the owner's.
 class PerchKeyLog {
   final DateTime Function() _clock;
-  PerchKeyLog({DateTime Function()? clock}) : _clock = clock ?? DateTime.now;
+
+  /// Reads the idle time when Perch begins pressing keys ([begin]): the system keeps only
+  /// the latest input, so the owner's input from before Perch's keys is known only then.
+  final InputIdleReader? sampler;
+
+  /// How long [begin] waits for [sampler] before pressing keys anyway.
+  final Duration sampleTimeout;
+
+  PerchKeyLog({DateTime Function()? clock, this.sampler, this.sampleTimeout = const Duration(milliseconds: 500)})
+      : _clock = clock ?? DateTime.now;
 
   DateTime? _start;
   DateTime? _end;
   int _running = 0;
+  DateTime? _ownerInput;
 
   /// Input this long after Perch's last key still counts as Perch's (the system may log
   /// the event a moment late).
   static const slack = Duration(seconds: 3);
+
+  /// The latest input known not to be Perch's, as sampled when Perch began pressing keys
+  /// (null: never sampled).
+  DateTime? get ownerInput => _ownerInput;
+
+  /// [began], after sampling the owner's last input when nothing of Perch's is running.
+  Future<void> begin() async {
+    final read = sampler;
+    if (read != null && _running == 0) {
+      try {
+        final idle = await read().timeout(sampleTimeout);
+        if (idle != null) {
+          final at = _clock().subtract(idle);
+          // Input inside Perch's previous keys was Perch's: the owner's stays as it was.
+          final owner = _ownerInput;
+          if (!covers(at) && (owner == null || at.isAfter(owner))) _ownerInput = at;
+        }
+      } catch (_) {}
+    }
+    began();
+  }
 
   void began() {
     if (_running++ == 0) _start = _clock();
@@ -120,14 +151,18 @@ class PerchKeyLog {
   }
 }
 
-/// A [TerminalConsole] that tells [log] whenever it presses keys or types.
-class KeyLoggingConsole implements TerminalConsole {
+/// A [TerminalConsole] that tells [log] whenever it presses keys, types, or brings a
+/// session's tab forward (Warp: posted tab-switch keys).
+class KeyLoggingConsole implements TerminalConsole, MessageTyper, ProvableConsole, DraftReader, ProcessMemory {
   final TerminalConsole inner;
   final PerchKeyLog log;
   KeyLoggingConsole(this.inner, this.log);
 
-  Future<bool> _logged(Future<bool> Function() press) async {
-    log.began();
+  @override
+  void forgetProcess(int pid) => forgetProcessOf(inner, pid);
+
+  Future<T> _logged<T>(Future<T> Function() press) async {
+    await log.begin();
     try {
       return await press();
     } finally {
@@ -140,13 +175,27 @@ class KeyLoggingConsole implements TerminalConsole {
   @override
   Future<bool> type(int pid, String text) => _logged(() => inner.type(pid, text));
   @override
+  Future<TypeOutcome> typeMessage(int pid, String text) => _logged(() => typeMessageInto(inner, pid, text));
+  @override
   Future<bool> keys(int pid, String keys) => _logged(() => inner.keys(pid, keys));
   @override
   Future<bool> pressEnter(int pid) => _logged(() => inner.pressEnter(pid));
   @override
   Future<String?> screen(int pid) => inner.screen(pid);
+  /// Logged too: bringing a session forward switches Warp's tabs with posted keys.
   @override
-  Future<bool> bringForward(int pid) => inner.bringForward(pid);
+  Future<bool> bringForward(int pid) => _logged(() => inner.bringForward(pid));
+  @override
+  Future<bool?> hasDraft(int pid) async {
+    final i = inner;
+    return i is DraftReader ? (i as DraftReader).hasDraft(pid) : null;
+  }
+
+  @override
+  set recentText(List<String> Function(int pid)? lookup) {
+    final i = inner;
+    if (i is ProvableConsole) (i as ProvableConsole).recentText = lookup;
+  }
   @override
   Future<bool> canOperate(int pid) => inner.canOperate(pid);
 }

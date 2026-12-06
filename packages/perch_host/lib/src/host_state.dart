@@ -36,6 +36,20 @@ class DeviceRecord {
   final int approvedAtMs;
   int? lastSeenAtMs;
 
+  /// SHA-256 (hex) of the [Hello.proof] its request to pair carried (newer apps): until the
+  /// device has used its key, only a hello with the same proof is handed the key. Null: an
+  /// app that sent none.
+  final String? proof;
+
+  /// The device's app reaches the relay with its own token once it has its key
+  /// ([Hello.relayToken]): the host registers that token's hash with the relay (and asks the
+  /// relay to revoke the id on removal). False for older apps: they keep the shared token.
+  bool relayToken;
+
+  /// The notification kinds the device's app shows beyond those of 1.1.0 ([Hello.pushKinds],
+  /// as of its last hello): kinds such as [PushKinds.drift] go only to apps that name them.
+  Set<String> pushKinds;
+
   DeviceRecord({
     required this.id,
     required this.name,
@@ -44,7 +58,10 @@ class DeviceRecord {
     this.keyed = false,
     required this.approvedAtMs,
     this.lastSeenAtMs,
-  });
+    this.proof,
+    this.relayToken = false,
+    Set<String>? pushKinds,
+  }) : pushKinds = pushKinds ?? {};
 
   bool get full => permission == DevicePermissions.full;
 
@@ -64,6 +81,9 @@ class DeviceRecord {
         'keyed': keyed,
         'approvedAtMs': approvedAtMs,
         'lastSeenAtMs': lastSeenAtMs,
+        'proof': ?proof,
+        if (relayToken) 'relayToken': true,
+        if (pushKinds.isNotEmpty) 'pushKinds': (pushKinds.toList()..sort()),
       };
 
   static DeviceRecord? tryFromJson(Object? v) {
@@ -86,6 +106,12 @@ class DeviceRecord {
       keyed: v['keyed'] == true,
       approvedAtMs: v['approvedAtMs'] is num ? (v['approvedAtMs'] as num).toInt() : 0,
       lastSeenAtMs: v['lastSeenAtMs'] is num ? (v['lastSeenAtMs'] as num).toInt() : null,
+      proof: v['proof'] is String ? v['proof'] as String : null,
+      relayToken: v['relayToken'] == true,
+      pushKinds: {
+        for (final k in (v['pushKinds'] is List ? v['pushKinds'] as List : const []))
+          if (k is String) k
+      },
     );
   }
 }
@@ -103,6 +129,12 @@ class HostState implements LimitStore, AccountsPersistence {
   /// The relay's invite code (a relay with invites refuses a machine's first contact
   /// without one). Never printed.
   String? relayInvite;
+
+  /// The machine id this host had before `forget-devices` and its relay host token (as
+  /// secret as the pairing secret; never printed): the next first contact with the relay
+  /// names it, so the new id takes its place on the invite instead of using up another.
+  /// Cleared once the relay accepted the new id.
+  ({String machineId, String hostToken})? relayReplaces;
   bool everPaired;
   String? lastName;
   int? lastPort;
@@ -134,8 +166,12 @@ class HostState implements LimitStore, AccountsPersistence {
   String? boardKey;
   String? boardKeyVersion;
 
-  /// Boards left behind by a key rotation, still to be deleted from the relay.
-  List<({String boardId, String key})> oldBoards = [];
+  /// Boards left behind by a key rotation, still to be deleted from the relay. [pull]:
+  /// read its records one last time first (a key replaced by a device); false after the host
+  /// rotated the key because a device that keeps the old one was removed or moved to watch
+  /// only: what is on that board may come from that device, and the devices that may
+  /// write push everything they have to the new board anyway.
+  List<({String boardId, String key, bool pull})> oldBoards = [];
 
   Uint8List? get boardKeyBytes {
     final k = boardKey;
@@ -144,7 +180,7 @@ class HostState implements LimitStore, AccountsPersistence {
 
   /// Keeps the board key when it is newer than the one here (or there is none). True when
   /// it was taken. A malformed id, key or version is refused.
-  bool takeBoardKey(String id, String key, String version) {
+  bool takeBoardKey(String id, String key, String version, {bool pullOld = true}) {
     final v = Hlc.parse(version);
     final bytes = base64UrlDecodeNoPad(key);
     if (v == null || bytes == null || bytes.length != pairingSecretLength || !RegExp(r'^[A-Za-z0-9_-]{22}$').hasMatch(id)) {
@@ -154,7 +190,7 @@ class HostState implements LimitStore, AccountsPersistence {
     if (mine != null && !(v > mine)) return false;
     final oldId = boardId, oldKey = boardKey;
     if (oldId != null && oldKey != null && oldId != id && !oldBoards.any((b) => b.boardId == oldId)) {
-      oldBoards.add((boardId: oldId, key: oldKey));
+      oldBoards.add((boardId: oldId, key: oldKey, pull: pullOld));
     }
     oldBoards.removeWhere((b) => b.boardId == id);
     boardId = id;
@@ -165,14 +201,14 @@ class HostState implements LimitStore, AccountsPersistence {
   }
 
   /// A new board key (a device was removed and keeps the old one): the old board is kept in
-  /// [oldBoards] until the relay copy is moved. Nothing when there is no board key yet.
+  /// [oldBoards] until the relay copy is deleted (not read: see [oldBoards]). Nothing when there is no board key yet.
   bool rotateBoardKey({DateTime? now}) {
     final cur = boardKeyVersion == null ? null : Hlc.parse(boardKeyVersion!);
     if (cur == null || boardKey == null) return false;
     final ms = (now ?? DateTime.now()).millisecondsSinceEpoch;
-    final v = ms > cur.ms ? Hlc(ms, 0, machineId) : Hlc(cur.ms, cur.counter + 1, machineId);
+    final v = ms > cur.ms ? Hlc(ms, 0, machineId) : cur.next(machineId);
     final k = newBoardKey();
-    return takeBoardKey(k.boardId, base64UrlNoPad(k.key), v.encode());
+    return takeBoardKey(k.boardId, base64UrlNoPad(k.key), v.encode(), pullOld: false);
   }
 
   /// The relay copy of [id] was deleted.
@@ -194,7 +230,8 @@ class HostState implements LimitStore, AccountsPersistence {
   DeviceRecord? findDevice(String idOrPrefix) => pickByPrefix(devices, idOrPrefix, (d) => d.id);
 
   /// Allows device [id] (replacing any earlier record of it) with its own new key.
-  DeviceRecord approveDevice(String id, {required String name, required String permission, int? nowMs}) {
+  /// [proof]: the hash of the proof its request carried ([DeviceRecord.proof]).
+  DeviceRecord approveDevice(String id, {required String name, required String permission, int? nowMs, String? proof}) {
     if (!DevicePermissions.all.contains(permission)) throw ArgumentError('Unknown permission: $permission');
     devices.removeWhere((d) => d.id == id);
     final d = DeviceRecord(
@@ -203,6 +240,7 @@ class HostState implements LimitStore, AccountsPersistence {
       permission: permission,
       key: newDeviceKey(),
       approvedAtMs: nowMs ?? DateTime.now().millisecondsSinceEpoch,
+      proof: proof,
     );
     devices.add(d);
     save();
@@ -214,6 +252,23 @@ class HostState implements LimitStore, AccountsPersistence {
     final d = device(id);
     if (d == null || d.key == null || d.keyed) return;
     d.keyed = true;
+    save();
+  }
+
+  /// The device's app said it uses its own relay token ([DeviceRecord.relayToken]).
+  void markRelayToken(String id) {
+    final d = device(id);
+    if (d == null || d.relayToken) return;
+    d.relayToken = true;
+    save();
+  }
+
+  /// The notification kinds the device's app named in its hello ([DeviceRecord.pushKinds]).
+  void setPushKinds(String id, Iterable<String> kinds) {
+    final d = device(id);
+    final now = kinds.toSet();
+    if (d == null || (d.pushKinds.length == now.length && d.pushKinds.containsAll(now))) return;
+    d.pushKinds = now;
     save();
   }
 
@@ -238,8 +293,12 @@ class HostState implements LimitStore, AccountsPersistence {
   void setDevicePermission(String id, String permission) {
     if (!DevicePermissions.all.contains(permission)) throw ArgumentError('Unknown permission: $permission');
     final d = device(id) ?? (throw ArgumentError('No such device: $id'));
+    final downgraded = d.full && permission != DevicePermissions.full;
     d.permission = permission;
     save();
+    // A device moved to watch only keeps the board key it had: the key moves on, as on
+    // removal.
+    if (downgraded) rotateBoardKey();
   }
 
   /// Removes device [id]; returns its record (null: there was none).
@@ -353,10 +412,15 @@ class HostState implements LimitStore, AccountsPersistence {
       }
       s.oldBoards = [
         for (final o in (j['oldBoards'] is List ? j['oldBoards'] as List : const []))
-          if (o is Map && o['id'] is String && o['key'] is String) (boardId: o['id'] as String, key: o['key'] as String)
+          if (o is Map && o['id'] is String && o['key'] is String)
+            (boardId: o['id'] as String, key: o['key'] as String, pull: o['pull'] != false)
       ];
       final invite = j['relayInvite'];
       if (invite is String && invite.trim().isNotEmpty) s.relayInvite = invite.trim();
+      final rr = j['relayReplaces'];
+      if (rr is Map && rr['machineId'] is String && rr['hostToken'] is String) {
+        s.relayReplaces = (machineId: rr['machineId'] as String, hostToken: rr['hostToken'] as String);
+      }
     }
     if (!valid) s.save();
     return s;
@@ -369,6 +433,7 @@ class HostState implements LimitStore, AccountsPersistence {
       'secret': base64UrlNoPad(secret),
       'relayUrl': relayUrl,
       if (relayInvite != null) 'relayInvite': relayInvite,
+      if (relayReplaces case final r?) 'relayReplaces': {'machineId': r.machineId, 'hostToken': r.hostToken},
       'everPaired': everPaired,
       'lastName': lastName,
       'lastPort': lastPort,
@@ -380,7 +445,9 @@ class HostState implements LimitStore, AccountsPersistence {
       'devices': [for (final d in devices) d.toJson()],
       if (boardId != null && boardKey != null && boardKeyVersion != null)
         'board': {'id': boardId, 'key': boardKey, 'version': boardKeyVersion},
-      if (oldBoards.isNotEmpty) 'oldBoards': [for (final o in oldBoards) {'id': o.boardId, 'key': o.key}],
+      if (oldBoards.isNotEmpty) 'oldBoards': [
+              for (final o in oldBoards) {'id': o.boardId, 'key': o.key, if (!o.pull) 'pull': false}
+            ],
     }));
   }
 
@@ -403,6 +470,9 @@ class HostState implements LimitStore, AccountsPersistence {
   /// Every paired device must scan again (and is forgotten): a new secret, and a new machine id so the relay
   /// (which trusts the first tokens it saw for an id) starts fresh too.
   void forgetDevices() {
+    // The id the relay knows (an earlier forget-devices whose new id never reached the relay
+    // keeps naming the one it knows).
+    if (relayUrl != null) relayReplaces ??= (machineId: machineId, hostToken: hostToken);
     secret = _newSecret();
     machineId = _newMachineId();
     everPaired = false;
@@ -412,6 +482,13 @@ class HostState implements LimitStore, AccountsPersistence {
     try {
       File(pngPath).deleteSync();
     } catch (_) {}
+  }
+
+  /// The relay accepted this machine id: the old one is no longer named.
+  void clearRelayReplaces() {
+    if (relayReplaces == null) return;
+    relayReplaces = null;
+    save();
   }
 
   /// Sets (or with null, clears) the relay URL. Throws [ArgumentError] for a bad URL.

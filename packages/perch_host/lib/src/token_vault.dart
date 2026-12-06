@@ -56,7 +56,10 @@ class MemoryTokenVault implements TokenVault {
 class WindowsDpapiVault implements TokenVault {
   final String directory;
   final VaultRunner _run;
-  WindowsDpapiVault({required this.directory, VaultRunner? run})
+
+  /// Where failures are reported (account ids only, never a token).
+  final void Function(String line)? log;
+  WindowsDpapiVault({required this.directory, VaultRunner? run, this.log})
       : _run = run ?? ((args, input) => _runWithStdin('powershell.exe', args, input));
 
   static const _entropy = 'perch-claude-account';
@@ -109,11 +112,15 @@ Add-Type -AssemblyName System.Security
   }
 
   @override
-  Future<void> remove(String accountId) async {
-    if (!validAccountId(accountId)) return;
-    try {
-      _file(accountId).deleteSync();
-    } catch (_) {}
+  Future<void> remove(String accountId) async => _removeFile(_file(accountId), accountId, log);
+}
+
+void _removeFile(File f, String accountId, void Function(String line)? log) {
+  if (!validAccountId(accountId) || !f.existsSync()) return;
+  try {
+    f.deleteSync();
+  } catch (e) {
+    log?.call('Could not delete the stored sign-in of account $accountId: ${e is FileSystemException ? e.osError?.message ?? e.message : 'error'}');
   }
 }
 
@@ -122,7 +129,11 @@ Add-Type -AssemblyName System.Security
 class MacKeychainVault implements TokenVault {
   static const service = 'perch-claude-account';
   final VaultRunner _run;
-  MacKeychainVault({VaultRunner? run}) : _run = run ?? ((args, input) => _runWithStdin('/usr/bin/security', args, input));
+
+  /// Where failures are reported (account ids only, never a token).
+  final void Function(String line)? log;
+  MacKeychainVault({VaultRunner? run, this.log})
+      : _run = run ?? ((args, input) => _runWithStdin('/usr/bin/security', args, input));
 
   static String _quote(String s) => '"${s.replaceAll(r'\', r'\\').replaceAll('"', r'\"')}"';
 
@@ -130,6 +141,8 @@ class MacKeychainVault implements TokenVault {
   Future<void> put(String accountId, String token) async {
     _check(accountId);
     await _run(['-i'], 'add-generic-password -U -a $accountId -s $service -w ${_quote(token)}\n');
+    // `security -i` exits 0 even when a command in it failed: read it back to be sure.
+    if (await get(accountId) != token) throw StateError('The Keychain did not keep the sign-in of account $accountId.');
   }
 
   @override
@@ -146,16 +159,25 @@ class MacKeychainVault implements TokenVault {
   @override
   Future<void> remove(String accountId) async {
     if (!validAccountId(accountId)) return;
+    if (await get(accountId) == null) return; // nothing stored
     try {
       await _run(['delete-generic-password', '-a', accountId, '-s', service], '');
-    } catch (_) {}
+    } catch (e) {
+      log?.call('Could not delete the stored sign-in of account $accountId from the Keychain: '
+          '${e is StateError ? e.message : 'error'}');
+    }
   }
 }
 
 /// Other platforms: one file per token, readable by the owner only (mode 600).
 class FileTokenVault implements TokenVault {
   final String directory;
-  FileTokenVault({required this.directory});
+  final Future<ProcessResult> Function(String executable, List<String> args) _run;
+
+  /// Where failures are reported (account ids only, never a token).
+  final void Function(String line)? log;
+  FileTokenVault({required this.directory, Future<ProcessResult> Function(String executable, List<String> args)? run, this.log})
+      : _run = run ?? Process.run;
 
   File _file(String id) => File('$directory${Platform.pathSeparator}$id.token');
 
@@ -165,7 +187,15 @@ class FileTokenVault implements TokenVault {
     Directory(directory).createSync(recursive: true);
     final f = _file(accountId);
     f.writeAsStringSync('', flush: true);
-    if (!Platform.isWindows) await Process.run('chmod', ['600', f.path]);
+    if (!Platform.isWindows) {
+      final r = await _run('chmod', ['600', f.path]);
+      if (r.exitCode != 0) {
+        try {
+          f.deleteSync();
+        } catch (_) {}
+        throw StateError('Could not make the sign-in file of account $accountId private.');
+      }
+    }
     f.writeAsStringSync(token, flush: true);
   }
 
@@ -181,18 +211,13 @@ class FileTokenVault implements TokenVault {
   }
 
   @override
-  Future<void> remove(String accountId) async {
-    if (!validAccountId(accountId)) return;
-    try {
-      _file(accountId).deleteSync();
-    } catch (_) {}
-  }
+  Future<void> remove(String accountId) async => _removeFile(_file(accountId), accountId, log);
 }
 
 /// The platform's protected storage for this host's state folder.
-TokenVault defaultTokenVault(String stateDir) {
+TokenVault defaultTokenVault(String stateDir, {void Function(String line)? log}) {
   final dir = '$stateDir${Platform.pathSeparator}accounts';
-  if (Platform.isWindows) return WindowsDpapiVault(directory: dir);
-  if (Platform.isMacOS) return MacKeychainVault();
-  return FileTokenVault(directory: dir);
+  if (Platform.isWindows) return WindowsDpapiVault(directory: dir, log: log);
+  if (Platform.isMacOS) return MacKeychainVault(log: log);
+  return FileTokenVault(directory: dir, log: log);
 }

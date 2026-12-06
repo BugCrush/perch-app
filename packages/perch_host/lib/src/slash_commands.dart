@@ -9,7 +9,8 @@ import 'package:perch_protocol/perch_protocol.dart';
 
 import 'transcript.dart' show claudeConfigDir;
 
-/// Claude Code's own commands (2.1.332: /schedule reworded, read on the Mac on 2026-11-26 in a tmux test session; /passes,
+/// Claude Code's own commands (2.1.337: /access added and /ship reworded, read on Windows on 2026-12-06 by walking the `/` list
+/// in a conhost test session; 2.1.332: /schedule reworded, read on the Mac on 2026-11-26 in a tmux test session; /passes,
 /// /privacy-settings and /web-setup do not show for the Mac's Team account and are kept; 2.1.331: /claude-approvals, /passes, /privacy-settings, /send-to-project, /ship,
 /// /steward and /web-setup added, /clear, /design-sync, /tasks and /teleport reworded, read on Windows on 2026-11-25;
 /// 2.1.328: /deep-research and /ultrareview added and /code-review reworded, read on
@@ -17,6 +18,7 @@ import 'transcript.dart' show claudeConfigDir;
 /// read on the Mac on 2026-11-18 by scrolling that list in a test session; Claude Code's
 /// bundled skills included, the owner's skills and plugins found separately below).
 const builtinCommands = <SlashCommandInfo>[
+  SlashCommandInfo(name: '/access', description: 'View the verification programs your account is in'),
   SlashCommandInfo(name: '/add-dir', description: 'Add a working directory', argumentHint: '<path>'),
   SlashCommandInfo(name: '/advisor', description: 'Let Claude consult a stronger model at key moments'),
   SlashCommandInfo(name: '/artifact-capabilities', description: 'Runtime capabilities for published Artifacts'),
@@ -102,7 +104,7 @@ const builtinCommands = <SlashCommandInfo>[
   SlashCommandInfo(name: '/schedule', description: 'Create and manage scheduled tasks that run in the cloud'),
   SlashCommandInfo(name: '/security-review', description: 'Complete a security review of the pending changes on the current branch'),
   SlashCommandInfo(name: '/send-to-project', description: "Send this session's work to a Claude Project"),
-  SlashCommandInfo(name: '/ship', description: 'Open a pull request if there is none, review it here, then watch it'),
+  SlashCommandInfo(name: '/ship', description: 'Open a pull request if there is none (on GitHub), review your change, then watch it'),
   SlashCommandInfo(name: '/simplify', description: 'Clean up the changed code without changing behavior'),
   SlashCommandInfo(name: '/skill-doctor', description: 'Show which loaded skills are unused and costing context'),
   SlashCommandInfo(name: '/skills', description: 'List available skills'),

@@ -73,6 +73,16 @@ void main() {
     expect(isReviewScreen(screen('ms_other_review.txt')), isTrue);
   });
 
+  test('the_shorter_bash_permission_prompt_of_2_1_337_is_a_permission_card', () {
+    // REAL, 2.1.337 Windows console: "shorter for shell commands … with the command set
+    // apart" (dashed rules around it) and a new footer "Tab to amend · ctrl+x r to report…".
+    final s = screen('permission_bash_2_1_337_windows.txt');
+    expect(detectDialog(s), DialogKind.permission);
+    expect(parseDialogOptions(s).map((o) => o.number), [1, 2, 3, 4]);
+    expect(parseDialogOptions(s).last.label, 'No');
+    expect(screenDrift(s), isNull);
+  });
+
   test('permission_options_and_kind', () {
     final s = screen('permission_create.txt');
     final o = parseDialogOptions(s);
@@ -207,5 +217,72 @@ void main() {
   test('only_the_last_numbered_block_is_taken', () {
     const s = '● Plan:\n  1. Alpha\n  2. Beta\n  3. Gamma\n\n Do you want to proceed?\n > 1. Yes\n   2. No\n Esc to cancel\n';
     expect(parseDialogOptions(s).map((x) => x.label), ['Yes', 'No']);
+  });
+
+  test('a_pasted_message_is_held_back_when_a_dialog_or_panel_replaced_the_box', () {
+    final rule = '─' * 80;
+    // The paste is in the box: Enter.
+    expect(checkPasted('● Done.\n$rule\n❯ Run the tests\n$rule\n  ? for shortcuts\n', 'Run the tests'), PastedCheck.ok);
+    // A permission request (or any of Claude Code's dialogs, or a panel) came up meanwhile.
+    expect(checkPasted(screen('permission_real.txt'), 'Run the tests'), PastedCheck.dialog);
+    expect(checkPasted(screen('auto_mode_setup_2_1_332.txt'), 'x'), PastedCheck.dialog);
+    expect(checkPasted(screen('status_panel_2_1_332.txt'), 'x'), PastedCheck.dialog);
+    // A hint that reads like a footer under a box that still shows is not a dialog.
+    expect(checkPasted('$rule\n❯ x\n$rule\n  Esc to cancel\n', 'x'), PastedCheck.ok);
+  });
+
+  test('a_numbered_list_inside_the_input_box_is_not_a_dialog', () {
+    final rule = '─' * 80;
+    // The pasted message ends in a numbered list; nothing is drawn under the box.
+    const msg = 'Please do these:\n1. Run the tests\n2. Fix what fails';
+    final s = '● Done.\n$rule\n❯ Please do these:\n  1. Run the tests\n  2. Fix what fails\n$rule\n';
+    expect(showsDialog(s), isFalse);
+    expect(parseDialogOptions(s), isEmpty);
+    expect(checkPasted(s, msg), PastedCheck.ok);
+    expect(inputBoxText(s), 'Please do these:\n1. Run the tests\n2. Fix what fails');
+    // The message starts with the list: the box's first row is "❯ 1. …".
+    final s2 = '● Done.\n$rule\n❯ 1. Run the tests\n  2. Fix what fails\n$rule\n';
+    expect(checkPasted(s2, '1. Run the tests\n2. Fix what fails'), PastedCheck.ok);
+    // Without the closing rule under it, or with a dialog's footer, it stays a dialog.
+    expect(showsDialog('● Done.\n$rule\n Do you want to proceed?\n ❯ 1. Yes\n   2. No\n'), isTrue);
+  });
+
+  test('a_hint_under_the_input_box_is_not_a_dialog_footer', () {
+    // REAL, 2.1.332 Windows Terminal: a pasted message ending in a numbered list; with more
+    // than one line in the box Claude Code adds "ctrl+g to edit in Notepad" to the status
+    // line under it. That hint was read as a dialog's footer and the list as its options:
+    // the message was typed but never sent. The same list also shows above (sent before).
+    final s = screen('idle_box_list_ctrl_g_2_1_332_windows.txt');
+    const msg = 'Do these, then reply with the word DONE only:\n1. Count to three silently.\n2. Think of a colour.';
+    expect(parseDialogOptions(s), isEmpty);
+    expect(showsDialog(s), isFalse);
+    expect(isPromptReady(s), isTrue);
+    expect(checkPasted(s, msg), PastedCheck.ok);
+    expect(inputBoxText(s), msg);
+    // A real dialog with that footer (no input box above it) is still one.
+    final rule = '─' * 80;
+    expect(showsDialog('● Plan ready.\n$rule\n Would you like to proceed?\n ❯ 1. Yes\n   2. No\n ctrl+g to edit in Notepad\n'),
+        isTrue);
+  });
+
+  test('the_input_box_text_and_the_owners_unsent_draft', () {
+    final rule = '─' * 80;
+    String box(String inside) => '● Done.\n$rule\n$inside\n$rule\n  ? for shortcuts\n';
+    expect(inputBoxText(box('❯')), '');
+    expect(inputBoxText(box('❯ fix the tests')), 'fix the tests');
+    expect(inputBoxText(box('❯ a long line that\n  wraps here')), 'a long line that\nwraps here');
+    expect(inputBoxText(screen('permission_real.txt')), isNull, reason: 'a dialog, no box');
+    expect(inputBoxText(screen('idle_after_deny.txt')), '');
+    // The placeholder is not a draft; anything else is, as far as plain text can tell.
+    expect(hasDraftText(box('❯ Try "refactor <filepath>"')), isFalse);
+    expect(hasDraftText(box('❯')), isFalse);
+    expect(hasDraftText(box('❯ half a thought')), isTrue);
+    // After the paste: the message alone in the box, or after the owner's text.
+    expect(checkPasted(box('❯ Run the tests'), 'Run the tests'), PastedCheck.ok);
+    expect(checkPasted(box('❯ half a thoughtRun the\n  tests'), 'Run the tests'), PastedCheck.draft);
+    expect(checkPasted(box('❯ notes: [Pasted text #1 +12 lines]'), 'many\nlines'), PastedCheck.draft);
+    expect(checkPasted(box('❯ [Pasted text #1 +12 lines]'), 'many\nlines'), PastedCheck.ok);
+    // A box drawn some other way: no guess, Enter as before.
+    expect(checkPasted(box('❯ something else'), 'Run the tests'), PastedCheck.ok);
   });
 }

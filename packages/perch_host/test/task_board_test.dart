@@ -302,6 +302,50 @@ void main() {
       // The files cover the whole task, not just the last turn.
       expect(b.tasks.single.report!.files.single, endsWith('a.txt'));
     });
+
+    test('a_task_whose_session_is_gone_for_good_reaches_review_after_a_full_listing', () async {
+      // The session ended unseen (killed with no hooks, /clear's new id, a move to another
+      // account, a host restart): it is no longer known.
+      final fake = ScriptedSessions(work.path);
+      final b = TaskBoard(
+          board: hostBoard('${state.path}${sep}t5'),
+          sessions: fake,
+          settle: const Duration(milliseconds: 50),
+          poll: const Duration(milliseconds: 20))
+        ..start();
+      addTearDown(b.dispose);
+      final t = await b.run((await b.save(task('Lost session'))).id);
+      expect(t.column, TaskColumn.inProgress);
+      fake.event(UserMessage(fake.started.single.prompt));
+      fake.state(SessionState.working);
+      // A listing that started before the session went missing does not prove it gone, nor
+      // does one still running.
+      final early = fake.listingStarts();
+      fake.gone = true;
+      await Future<void>.delayed(const Duration(milliseconds: 200));
+      final pending = fake.listingStarts();
+      fake.listingDone(early);
+      await Future<void>.delayed(const Duration(milliseconds: 300));
+      expect(b.tasks.single.column, TaskColumn.inProgress);
+      fake.listingDone(pending);
+      await waitUntil(() => b.tasks.single.column == TaskColumn.review, timeout: const Duration(seconds: 5));
+    });
+
+    test('an_ended_session_the_manager_remembers_finishes_its_task', () async {
+      final ext = FakeExternalSessions();
+      final m = SessionManager(launcher: fakeLauncher(), external: ext, claudeConfigDir: '${tmp.path}${sep}cfg');
+      addTearDown(m.dispose);
+      const cid = 'aaaaaaaa-0000-4000-8000-0000000000a1';
+      ext.entries = [ext.entry(pid: 31, sessionId: cid, cwd: work.path, status: 'busy')];
+      await m.list();
+      m.history(cid); // watched
+      ext.entries = [];
+      await m.list();
+      final ended = m.summaryOf(cid);
+      expect(ended, isNotNull, reason: 'an ended session is still known');
+      expect(ended!.live, isFalse);
+      expect(ended.state, SessionState.stopped);
+    });
   });
 
   group('the board', () {
@@ -419,8 +463,24 @@ class ScriptedSessions implements TaskSessions {
 
   @override
   Future<void> sendTo(String sessionId, String text) async {}
+  /// The session is gone (no longer known, as after a host restart or a new id).
+  bool gone = false;
+  var _listings = 0;
+  var _lastListing = 0;
+
+  /// A listing of the machine's sessions starts ([listingDone] ends it).
+  int listingStarts() => ++_listings;
+  void listingDone(int n) {
+    if (n > _lastListing) _lastListing = n;
+  }
+
   @override
-  SessionSummary? summaryOf(String sessionId) => sessionId == 'pid:77' && started.isNotEmpty ? _summary : null;
+  SessionSummary? summaryOf(String sessionId) =>
+      sessionId == 'pid:77' && started.isNotEmpty && !gone ? _summary : null;
+  @override
+  int get listingMark => _listings;
+  @override
+  bool listedSince(int mark) => _lastListing > mark;
   @override
   List<ConversationEvent> eventsOf(String sessionId) => List.of(_log);
   @override

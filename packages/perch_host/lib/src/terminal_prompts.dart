@@ -185,8 +185,13 @@ class TerminalAnswerer {
   final Duration poll;
   final Duration timeout;
 
+  /// Pause between typed text and the Enter after it (a quick burst is taken for a paste,
+  /// in which Enter is a new line).
+  final Duration beforeEnter;
+
   TerminalAnswerer(this.console, this.pid,
-      {this.poll = const Duration(milliseconds: 300), this.timeout = const Duration(seconds: 6)});
+      {this.poll = const Duration(milliseconds: 300), this.timeout = const Duration(seconds: 6), Duration? beforeEnter})
+      : beforeEnter = beforeEnter ?? poll;
 
   Never _fail(String why) => throw CannotAnswerInTerminal(why);
 
@@ -315,7 +320,7 @@ class TerminalAnswerer {
     if (!a.allow && reason.isNotEmpty) {
       // A denial ends the turn; the reason follows as the next message.
       await _waitFor(isPromptReady) ?? _fail('Denied, but the reason could not be sent.');
-      if (!await console.type(pid, reason)) _fail('Denied, but the reason could not be typed.');
+      if (await typeMessageInto(console, pid, reason) != TypeOutcome.sent) _fail('Denied, but the reason could not be typed.');
     }
   }
 
@@ -356,7 +361,8 @@ class TerminalAnswerer {
       if (feedback.isEmpty) _fail('Tell Claude what to change.');
       await _waitFor((x) => parseDialogOptions(x).any((o) => o.selected && o.number == tell.number)) ??
           _fail('Could not move to the choice.');
-      await _keys(feedback);
+      await _keys(oneLine(feedback));
+      await Future<void>.delayed(beforeEnter);
       await _enter();
       await _movedOn(s);
       return;
@@ -366,7 +372,9 @@ class TerminalAnswerer {
     await _movedOn(s);
     if (feedback.isNotEmpty) {
       await _waitFor(isPromptReady) ?? _fail('Kept planning, but the feedback could not be sent.');
-      if (!await console.type(pid, feedback)) _fail('Kept planning, but the feedback could not be typed.');
+      if (await typeMessageInto(console, pid, feedback) != TypeOutcome.sent) {
+        _fail('Kept planning, but the feedback could not be typed.');
+      }
     }
   }
 
@@ -411,7 +419,8 @@ class TerminalAnswerer {
           await _choose(other);
           await _waitFor((x) => parseDialogOptions(x).any((o) => o.selected && o.number == other.number)) ??
               _fail('Could not move to the free answer.');
-          await _keys(answer);
+          await _keys(oneLine(answer));
+          await Future<void>.delayed(beforeEnter);
           await _enter();
         }
       }
@@ -481,7 +490,7 @@ class TerminalAnswerer {
             ticked(x) &&
             parseDialogOptions(x).any((o) => o.selected && o.number == otherNo && o.label.startsWith('Type something'))) ??
         _fail('Could not move to the typed answer.');
-    await _keys(other);
+    await _keys(oneLine(other));
     await _waitFor((x) =>
             ticked(x) &&
             parseDialogOptions(x)

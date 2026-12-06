@@ -187,6 +187,20 @@ void main() {
       expect(fetches, 2);
     });
 
+    test('a_newer_checked_version_reads_the_notes_again_from_there', () async {
+      var fetches = 0;
+      final scanner = ReleaseNotesScanner(store: VersionStore.load(tmp.path), fetch: (_) async {
+        fetches++;
+        return changelog;
+      });
+      final from323 = await scanner.scan(installed: '2.1.326', newestChecked: '2.1.323');
+      expect(from323.versions, ['2.1.324', '2.1.325', '2.1.326']);
+      // 2.1.325 was verified on this machine meanwhile: only what came after it matters.
+      final from325 = await scanner.scan(installed: '2.1.326', newestChecked: '2.1.325');
+      expect(fetches, 2);
+      expect(from325.versions, ['2.1.326']);
+    });
+
     test('a_failed_fetch_says_the_notes_could_not_be_read_and_is_not_cached', () async {
       var fail = true;
       final store = VersionStore.load(tmp.path);
@@ -197,7 +211,7 @@ void main() {
       final f = await scanner.scan(installed: '2.1.325', newestChecked: '2.1.323');
       expect(f.checked, isFalse);
       expect(f.error, isNotNull);
-      expect(store.releaseNotes(ReleaseNotesScanner.cacheKey('2.1.325')), isNull);
+      expect(store.releaseNotes(ReleaseNotesScanner.cacheKey('2.1.325', newestChecked: '2.1.323')), isNull);
       fail = false;
       final g = await scanner.scan(installed: '2.1.325', newestChecked: '2.1.323');
       expect(g.checked, isTrue);

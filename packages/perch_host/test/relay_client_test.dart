@@ -3,6 +3,7 @@ import 'dart:convert';
 import 'dart:io';
 import 'dart:typed_data';
 
+import 'package:perch_host/src/host_board_relay.dart' show DailyLimitWait;
 import 'package:perch_host/src/host_state.dart';
 import 'package:perch_host/src/relay_client.dart';
 import 'package:perch_host/src/server.dart';
@@ -26,6 +27,11 @@ class FakeRelay {
   String? checkError;
   int pings = 0;
 
+  /// A relay with the per-device token endpoint (else an older one: 404, as for any unknown
+  /// path), and the requests it took (method, path and query; bodies hold only hashes).
+  bool tokenEndpoint = false;
+  final List<({String method, Uri uri, String body})> tokenRequests = [];
+
   Future<String> start() async {
     http = await HttpServer.bind(InternetAddress.loopbackIPv4, 0);
     http.listen((req) async {
@@ -39,6 +45,15 @@ class FakeRelay {
       }
       if (refuse) {
         req.response.statusCode = 403;
+        await req.response.close();
+        return;
+      }
+      if (!WebSocketTransformer.isUpgradeRequest(req)) {
+        final body = await utf8.decoder.bind(req).join();
+        final known = tokenEndpoint && req.uri.path.endsWith('/token-hash');
+        if (known) tokenRequests.add((method: req.method, uri: req.uri, body: body));
+        req.response.statusCode = known ? 200 : 404;
+        req.response.write(known ? '{}' : '{"error":"notFound"}');
         await req.response.close();
         return;
       }
@@ -233,6 +248,44 @@ void main() {
     expect(state.device('new-phone')!.key, k.key);
   });
 
+  test('new app behind an older relay (no token endpoint): admitted as before, the 404 tolerated', () async {
+    await server.start();
+    await waitUntil(() => client.connected);
+    final phone = RelayDevice(relay, 'own-phone', state);
+    state.confirmKey('own-phone');
+    await phone.handshake();
+    phone.send(const Hello(deviceName: 'P', pairing: 2, relayToken: true));
+    await phone.next<Welcome>();
+    await phone.next<Sessions>();
+    expect(await server.relayTokens.register('own-phone'), isFalse);
+    expect(server.relayTokens.registered('own-phone'), isFalse);
+    expect(relay.uris.where((u) => u.path.endsWith('/token-hash')), isNotEmpty);
+    expect(client.connected, isTrue);
+  });
+
+  test('new app behind a newer relay: its token hash is registered over HTTP, released and deleted with the host token', () async {
+    relay.tokenEndpoint = true;
+    await server.start();
+    await waitUntil(() => client.connected);
+    final phone = RelayDevice(relay, 'own-phone', state);
+    state.confirmKey('own-phone');
+    await phone.handshake();
+    phone.send(const Hello(deviceName: 'P', pairing: 2, relayToken: true));
+    await phone.next<Welcome>();
+    await waitUntil(() => relay.tokenRequests.isNotEmpty);
+    final put = relay.tokenRequests.single;
+    expect(put.method, 'PUT');
+    expect(put.uri.path, '/m/${state.machineId}/devices/own-phone/token-hash');
+    expect(jsonDecode(put.body), {'hash': tokenHash(relayOwnDeviceToken(state.device('own-phone')!.keyBytes!))});
+    final i = relay.uris.lastIndexWhere((u) => u.path.endsWith('/token-hash'));
+    expect(relay.headers[i].value('authorization'), 'Bearer ${state.hostToken}');
+
+    server.removeDevice('own-phone');
+    await waitUntil(() => relay.tokenRequests.length == 2);
+    expect(relay.tokenRequests.last.method, 'DELETE');
+    expect(relay.tokenRequests.last.uri.queryParameters, {'revoke': '1'});
+  });
+
   test('a_device_with_the_wrong_secret_is_closed_through_the_relay', () async {
     await server.start();
     await waitUntil(() => client.connected);
@@ -257,6 +310,25 @@ void main() {
     await waitUntil(() => server.connectedDevices == 0);
     await waitUntil(() => client.connections == 2, timeout: const Duration(seconds: 10));
     expect(relay.hosts.length, 2);
+  });
+
+  test('an open for a device that already has a link starts a fresh handshake (the relay re-introduces devices)', () async {
+    await server.start();
+    await waitUntil(() => client.connected);
+    final phone = RelayDevice(relay, 'phone', state);
+    await phone.handshake();
+    phone.send(const Hello(deviceName: 'P'));
+    await phone.next<Welcome>();
+    expect(server.connectedDevices, 1);
+    // As the relay does for every connected device when the host reconnects: the old
+    // channel is gone, the device starts again on the same id.
+    relay.received.clear();
+    final again = RelayDevice(relay, 'phone', state);
+    await again.handshake();
+    await waitUntil(() => server.connectedDevices == 0);
+    again.send(const Hello(deviceName: 'P'));
+    await again.next<Welcome>();
+    expect(server.connectedDevices, 1);
   });
 
   test('stop_remote_access_disconnects_from_the_relay_and_resume_reconnects', () async {
@@ -292,6 +364,46 @@ void main() {
     expect(client.limitedUntil!.hour, 0);
   });
 
+  test('a host clock running fast: a daily limit again right after its new day is retried in minutes, not tomorrow', () async {
+    // The host's clock says 23:59:59.7 UTC; the relay's day has not ended yet.
+    final offset = DateTime.utc(2026, 11, 24, 23, 59, 59, 700).difference(DateTime.now());
+    client = RelayClient(
+      state: state,
+      onDevice: server.attach,
+      now: () => DateTime.now().add(offset),
+      limitWait: DailyLimitWait(recheck: const Duration(milliseconds: 400)),
+      newDayJitter: Duration.zero,
+    );
+    server.relay = client;
+    await server.start();
+    await waitUntil(() => client.connected);
+    await relay.host.close(4029, 'daily limit');
+    await waitUntil(() => client.limitedUntil != null);
+    expect(client.limitedUntil, DateTime.utc(2026, 11, 25));
+    // The host's new day: it tries, and the relay (still on its old day) refuses again.
+    await waitUntil(() => relay.hosts.length == 2, timeout: const Duration(seconds: 10));
+    await waitUntil(() => client.connected);
+    await relay.host.close(4029, 'daily limit');
+    await waitUntil(() => client.limitedUntil != null);
+    expect(client.limitedUntil!.difference(DateTime.now().add(offset)).inSeconds, lessThan(5),
+        reason: 'not another day');
+    await waitUntil(() => relay.hosts.length == 3, timeout: const Duration(seconds: 10));
+    await waitUntil(() => client.connected);
+  });
+
+  test('replaced by another host with the same machine id: it backs off long instead of taking the relay back at once', () async {
+    client = RelayClient(state: state, onDevice: server.attach, replacedBackoff: const Duration(seconds: 2));
+    server.relay = client;
+    await server.start();
+    await waitUntil(() => client.connected);
+    await relay.host.close(4000, 'replaced');
+    await waitUntil(() => !client.connected);
+    expect(client.status, contains('another host'));
+    await Future<void>.delayed(const Duration(milliseconds: 1500));
+    expect(relay.hosts.length, 1, reason: 'not straight back');
+    await waitUntil(() => relay.hosts.length == 2, timeout: const Duration(seconds: 10));
+  });
+
   test('a_refused_connection_is_retried_with_backoff', () async {
     relay.refuse = true;
     await server.start();
@@ -322,6 +434,27 @@ void main() {
     expect(client.refusal, isNull);
     expect(relay.headers.last.value('x-perch-invite'), 'perch-abcd-efgh-jkmn');
     expect(HostState.load(state.directory).relayInvite, 'perch-abcd-efgh-jkmn', reason: 'kept in host.json');
+  });
+
+  test('after forget-devices the first connection names the old machine id and proves it held it, then forgets it', () async {
+    final oldId = state.machineId, oldToken = state.hostToken;
+    state.forgetDevices();
+    expect(state.machineId, isNot(oldId));
+    expect(HostState.load(state.directory).relayReplaces?.machineId, oldId, reason: 'kept until the relay took the new id');
+    await server.start();
+    await waitUntil(() => client.connected);
+    final h = relay.headers.last;
+    expect(h.value('x-perch-replaces'), oldId);
+    expect(h.value('x-perch-replaces-token'), oldToken);
+    await waitUntil(() => state.relayReplaces == null);
+    expect(HostState.load(state.directory).relayReplaces, isNull);
+    // A second forget-devices before the relay saw the new id still names the registered one.
+    final registered = state.machineId;
+    state.forgetDevices();
+    final between = state.machineId;
+    state.forgetDevices();
+    expect(state.relayReplaces!.machineId, registered);
+    expect(between, isNot(registered));
   });
 
   test('the shared pool used up: the host waits for the next UTC day', () async {

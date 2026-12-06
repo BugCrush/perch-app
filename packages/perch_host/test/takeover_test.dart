@@ -168,6 +168,56 @@ void main() {
     expect(external.kills, [5555]);
   });
 
+  test('a_forced_take_over_whose_process_ended_is_taken_over_again_without_the_old_terminal', () async {
+    terminalEntry(status: 'busy');
+    await manager.list();
+    await manager.takeOver(sid, force: true);
+    // The terminal's pid now belongs to some other process.
+    external.entries = [external.entry(pid: 5555, cwd: work.path, name: 'someone else')];
+    external.killRemoves = false;
+    await manager.send(sid, 'crash now');
+    await waitUntil(() async => (await summaryOf(sid)).live == false);
+    // Not busy (the terminal's old state), and the old pid is not killed again.
+    await manager.send(sid, 'hello again');
+    await waitUntil(() => manager.history(sid).events.whereType<AssistantText>().any((e) => e.text == 'echo: hello again'));
+    expect(external.kills, [5555]);
+  });
+
+  test('a_pid_claude_code_registers_for_another_conversation_is_never_killed', () async {
+    terminalEntry();
+    await manager.list();
+    Directory('${tmp.path}${sep}config${sep}sessions').createSync(recursive: true);
+    File('${tmp.path}${sep}config${sep}sessions${sep}5555.json')
+        .writeAsStringSync(jsonEncode({'pid': 5555, 'sessionId': '99999999-2222-4333-8444-555555555555'}));
+    await expectLater(manager.takeOver(sid), throwsA(isA<TakeoverFailed>()));
+    expect(external.kills, isEmpty);
+  });
+
+  test('a_card_open_at_take_over_is_closed_and_its_held_hook_let_go', () async {
+    terminalEntry(status: 'busy', waitingFor: 'permission');
+    typer.operable = false; // a terminal Perch cannot type into: the hook waits for the phone
+    await manager.list();
+    manager.history(sid);
+    final closed = <String>[];
+    manager.promptsClosed.listen((p) => closed.add(p.promptId));
+    const input = {'command': 'touch x.txt', 'description': 'Make a file'};
+    final held = manager.holdPermissionHook({
+      'session_id': sid,
+      'cwd': work.path,
+      'hook_event_name': 'PermissionRequest',
+      'tool_name': 'Bash',
+      'tool_input': input,
+    });
+    await waitUntil(() => manager.isHoldingHook(sid));
+    final card = manager.history(sid).openPrompts.single.promptId;
+    await manager.takeOver(sid, force: true);
+    expect(await held.timeout(const Duration(seconds: 2)), isNull, reason: 'the terminal is gone: no decision');
+    expect(manager.isHoldingHook(sid), isFalse);
+    expect(manager.history(sid).openPrompts, isEmpty);
+    await waitUntil(() => closed.contains(card));
+    await waitUntil(() => manager.quiet, timeout: const Duration(seconds: 10));
+  });
+
   test('pid_only_session_is_read_only', () async {
     external.entries = [external.entry(pid: 77, cwd: work.path)];
     await manager.list();
@@ -199,6 +249,20 @@ void main() {
     expect((await manager.list()).where((x) => x.id == sid).length, 1);
     await expectLater(manager.takeOver(sid), completes); // can be taken over again
     expect(external.kills, [5555, 6666]);
+  });
+
+  test('listings_at_the_same_time_hand_back_once', () async {
+    terminalEntry();
+    await manager.list();
+    await manager.takeOver(sid);
+    terminalEntry(pid: 6666);
+    final calls = external.listCalls;
+    // The 5-second listing, a hook's lookup and a phone's request, all at once.
+    await Future.wait([manager.list(), manager.list(), manager.list()]);
+    final notices = manager.history(sid).events.whereType<Notice>().where((n) => n.text == handBackNotice);
+    expect(notices, hasLength(1));
+    expect(external.listCalls - calls, lessThanOrEqualTo(2), reason: 'one runs, the others wait for one more');
+    expect((await summaryOf(sid)).origin, SessionOrigin.external);
   });
 
   // Mac, 2026-11-26: after the hand-back the host's own copy (stopped by it) sent its

@@ -22,11 +22,12 @@ void main() {
       List<ConversationEvent> events = const [],
       bool hasEarlier = false,
       String? alias,
+      Welcome w = welcome,
       void Function(BuildContext context, HostConnection connection, String cwd)? openPerch}) async {
     conn = HostConnection(testMachine(id: 'm', label: 'Desk', lan: ['10.0.0.1:8787'], alias: alias),
         channelFactory: channels.factory);
     conn.connect();
-    channels.last.send(welcome);
+    channels.last.send(w);
     channels.last.send(Sessions(sessions: [summary('s1', name: 'Fix login', state: state, origin: origin)]));
     await tester.runAsync(() => eventually(() => conn.link.value == LinkState.online && conn.sessions.value.isNotEmpty));
     tallPhone(tester, height: 2340);
@@ -158,6 +159,45 @@ void main() {
     expect(tester.widget<TextField>(composer()).controller!.text, isEmpty);
   });
 
+  /// The host's side drops the connection: the app is offline (its retry waits).
+  Future<void> goOffline(WidgetTester tester) async {
+    await tester.runAsync(() async {
+      await channels.last.close();
+      await eventually(() => conn.link.value != LinkState.online);
+    });
+    await tester.pumpAndSettle();
+  }
+
+  /// The app reconnects (its retry timer fires) and the host welcomes it again (at once, as
+  /// a live host does: a LAN address counts only once the host's answer opens, within the
+  /// LAN timeout of the test's clock).
+  Future<void> reconnect(WidgetTester tester, {List<PromptRequest> openPrompts = const []}) async {
+    channels.answerHello = welcome;
+    await tester.pump(const Duration(seconds: 2));
+    await tester.runAsync(() => eventually(() => conn.link.value == LinkState.online));
+    channels.answerHello = null;
+    await tester.runAsync(() => eventually(() => channels.last.messages.whereType<Subscribe>().isNotEmpty));
+    channels.last.send(Events(sessionId: 's1', events: const [], openPrompts: openPrompts));
+    await settleFrames(tester);
+  }
+
+  testWidgets('a message written while offline is kept, not thrown away', (tester) async {
+    await open(tester);
+    await goOffline(tester);
+    final offlineHost = channels.last;
+    await sendText(tester, 'Now add tests');
+    expect(offlineHost.messages.whereType<SendMessage>(), isEmpty);
+    expect(tester.widget<TextField>(composer()).controller!.text, 'Now add tests');
+    expect(find.text('Not connected. Your message is kept.'), findsOneWidget);
+    await reconnect(tester);
+    await tester.pump(const Duration(seconds: 6)); // the note has gone
+    await tester.pumpAndSettle();
+    await tester.tap(find.byKey(const ValueKey('send')));
+    await settleFrames(tester);
+    expect(channels.last.messages.whereType<SendMessage>().single.text, 'Now add tests');
+    expect(tester.widget<TextField>(composer()).controller!.text, isEmpty);
+  });
+
   testWidgets('stop_button_only_while_working_and_sends_interrupt', (tester) async {
     await open(tester, state: SessionState.idle);
     expect(find.byKey(const ValueKey('stop')), findsNothing);
@@ -244,6 +284,25 @@ void main() {
     expect((after[1] as SendMessage).text, 'Second try');
   });
 
+  testWidgets('declining the take-over gives the message back', (tester) async {
+    await open(tester, origin: SessionOrigin.external, state: SessionState.working);
+    await sendText(tester, 'Keep going');
+    await hostSends(tester, const ErrorMessage(code: ErrorCodes.cannotType, message: 'Could not type'));
+    await tester.tap(button('Cancel'));
+    await settleFrames(tester);
+    expect(tester.widget<TextField>(composer()).controller!.text, 'Keep going');
+
+    await tester.enterText(composer(), '');
+    await sendText(tester, 'Do this instead');
+    await hostSends(tester, const ErrorMessage(code: ErrorCodes.cannotType, message: 'Could not type'));
+    await tester.tap(button('Continue'));
+    await settleFrames(tester);
+    await hostSends(tester, const ErrorMessage(code: ErrorCodes.sessionBusy, message: 'Claude is still working in the terminal'));
+    await tester.tap(button('Cancel'));
+    await settleFrames(tester);
+    expect(tester.widget<TextField>(composer()).controller!.text, 'Do this instead');
+  });
+
   testWidgets('a_dialog_in_the_terminal_gives_the_message_back_and_offers_no_take_over', (tester) async {
     await open(tester, origin: SessionOrigin.external);
     await sendText(tester, 'Keep going');
@@ -252,6 +311,33 @@ void main() {
         findsOneWidget);
     expect(find.text('Perch cannot type into this terminal'), findsNothing);
     expect(tester.widget<TextField>(composer()).controller!.text, 'Keep going');
+    expect(sent().whereType<TakeOver>(), isEmpty);
+    expect(sent().length, 1);
+  });
+
+  testWidgets('someone_typing_at_the_terminal_gives_the_message_back', (tester) async {
+    await open(tester, origin: SessionOrigin.external);
+    await sendText(tester, 'Keep going');
+    await hostSends(tester,
+        const ErrorMessage(code: ErrorCodes.terminalDialog, message: 'Someone is typing in this session\'s terminal'));
+    expect(find.text('Someone is typing in the terminal on devbox. Send again once that is sent or cleared.'),
+        findsOneWidget);
+    expect(tester.widget<TextField>(composer()).controller!.text, 'Keep going');
+    expect(sent().whereType<TakeOver>(), isEmpty);
+  });
+
+  testWidgets('typed_but_not_sent_keeps_the_composer_empty_and_offers_no_take_over', (tester) async {
+    await open(tester, origin: SessionOrigin.external);
+    await sendText(tester, 'Keep going');
+    await hostSends(
+        tester,
+        const ErrorMessage(
+            code: ErrorCodes.typedNotSent,
+            message: 'Your message was typed into the terminal on this machine but not sent: press Enter there.'));
+    expect(find.text('Your message was typed into the terminal on devbox but not sent: press Enter there.'),
+        findsOneWidget);
+    expect(find.text('Perch cannot type into this terminal'), findsNothing);
+    expect(tester.widget<TextField>(composer()).controller!.text, isEmpty);
     expect(sent().whereType<TakeOver>(), isEmpty);
     expect(sent().length, 1);
   });
@@ -300,10 +386,25 @@ void main() {
     expect(find.text('Waiting for you in the terminal'), findsOneWidget);
     await tester.tap(find.text('Continue on phone'));
     await settleFrames(tester);
+    // It closes the session in the terminal: asked first.
+    expect(find.text('Continue Fix login on your phone?'), findsOneWidget);
+    expect(sent(), isEmpty);
+    await tapDanger(tester, 'Continue on phone');
+    await settleFrames(tester);
     final s = sent();
     expect(s[0], isA<TakeOver>());
     expect((s[0] as TakeOver).force, isTrue);
     expect((s[1] as SendMessage).text, 'please continue');
+  });
+
+  testWidgets('a watch-only device is not offered Continue on phone', (tester) async {
+    await open(tester,
+        origin: SessionOrigin.external,
+        state: SessionState.waitingPermission,
+        w: const Welcome(
+            machineName: 'devbox', os: 'windows', hostVersion: '0.1.0', permission: DevicePermissions.watch));
+    expect(find.text('Waiting for you in the terminal'), findsOneWidget);
+    expect(find.text('Continue on phone'), findsNothing);
   });
 
   testWidgets('open_prompt_shows_its_card_and_answers', (tester) async {
@@ -319,6 +420,128 @@ void main() {
     expect((a.answer as PermissionAnswer).allow, isTrue);
     await hostSends(tester, const PromptClosed(sessionId: 's1', promptId: 'r1'));
     expect(find.text('Claude wants to use Bash'), findsNothing);
+    expect(find.text('Answered elsewhere'), findsNothing, reason: 'this device answered it');
+  });
+
+
+  const bashPrompt =
+      PromptRequest(promptId: 'r1', kind: PromptKind.permission, toolName: 'Bash', input: {'command': 'rm -rf build'});
+
+  testWidgets('a card answered while offline is not taken and stays usable', (tester) async {
+    await open(tester, state: SessionState.waitingPermission);
+    await hostSends(tester, const PromptOpened(sessionId: 's1', prompt: bashPrompt));
+    await goOffline(tester);
+    final offlineHost = channels.last;
+    await tester.tap(find.text('Allow'));
+    await settleFrames(tester);
+    expect(offlineHost.messages.whereType<AnswerPrompt>(), isEmpty);
+    expect(find.text('Not connected. Your answer was not sent.'), findsOneWidget);
+    expect(enabled(tester, 'Allow'), isTrue);
+    await reconnect(tester, openPrompts: [bashPrompt]);
+    await tester.pump(const Duration(seconds: 6)); // the note has gone
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('Allow'));
+    await settleFrames(tester);
+    expect(channels.last.messages.whereType<AnswerPrompt>().single.promptId, 'r1');
+  });
+
+  testWidgets('a card answered just before the connection dropped is usable again when it comes back open',
+      (tester) async {
+    await open(tester, state: SessionState.waitingPermission);
+    await hostSends(tester, const PromptOpened(sessionId: 's1', prompt: bashPrompt));
+    await tester.tap(find.text('Allow'));
+    await settleFrames(tester);
+    expect(enabled(tester, 'Allow'), isFalse);
+    await goOffline(tester);
+    await reconnect(tester, openPrompts: [bashPrompt]);
+    expect(enabled(tester, 'Allow'), isTrue, reason: 'the answer was lost with the old connection');
+    await tester.tap(find.text('Allow'));
+    await settleFrames(tester);
+    expect(channels.last.messages.whereType<AnswerPrompt>().single.promptId, 'r1');
+  });
+
+  testWidgets('a card the machine never closes is usable again after a while', (tester) async {
+    await open(tester, state: SessionState.waitingPermission);
+    await hostSends(tester, const PromptOpened(sessionId: 's1', prompt: bashPrompt));
+    await tester.tap(find.text('Allow'));
+    await settleFrames(tester);
+    expect(enabled(tester, 'Allow'), isFalse);
+    await tester.pump(const Duration(seconds: 31));
+    await tester.pumpAndSettle();
+    expect(enabled(tester, 'Allow'), isTrue);
+    expect(find.text('No answer from devbox yet. You can answer again.'), findsOneWidget);
+  });
+
+  const deckPrompt = PromptRequest(promptId: 'toolu_q', kind: PromptKind.question, toolName: 'AskUserQuestion', input: {
+    'questions': [
+      {
+        'question': 'Which color?',
+        'header': 'Color',
+        'options': [
+          {'label': 'Red', 'description': ''},
+          {'label': 'Blue', 'description': ''}
+        ],
+        'multiSelect': false
+      },
+      {
+        'question': 'Which size?',
+        'header': 'Size',
+        'options': [
+          {'label': 'Small', 'description': ''},
+          {'label': 'Large', 'description': ''}
+        ],
+        'multiSelect': false
+      }
+    ]
+  });
+
+  testWidgets('a newer card does not throw away answers chosen on an older one', (tester) async {
+    await open(tester, state: SessionState.waitingQuestion);
+    await hostSends(tester, const PromptOpened(sessionId: 's1', prompt: deckPrompt));
+    await tester.tap(find.text('Red'));
+    await tester.pumpAndSettle();
+    expect(find.text('CLAUDE ASKS · 2 OF 2'), findsOneWidget);
+    // A subagent asks for a permission meanwhile: its card shows; then it is answered.
+    await hostSends(tester, const PromptOpened(sessionId: 's1', prompt: bashPrompt));
+    expect(find.text('Claude wants to use Bash'), findsOneWidget);
+    await hostSends(tester, const PromptClosed(sessionId: 's1', promptId: 'r1'));
+    expect(find.text('CLAUDE ASKS · 2 OF 2'), findsOneWidget, reason: 'the deck is where it was');
+    await tester.tap(find.text('Large'));
+    await tester.pumpAndSettle();
+    await tester.tap(button('Submit'));
+    await settleFrames(tester);
+    final a = sent().whereType<AnswerPrompt>().single.answer as QuestionAnswer;
+    expect(a.answers, {'Which color?': 'Red', 'Which size?': 'Large'});
+  });
+
+  testWidgets('a deck submitted while offline keeps its answers and can be sent again', (tester) async {
+    await open(tester, state: SessionState.waitingQuestion);
+    await hostSends(tester, const PromptOpened(sessionId: 's1', prompt: deckPrompt));
+    await tester.tap(find.text('Blue'));
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('Small'));
+    await tester.pumpAndSettle();
+    await goOffline(tester);
+    await tester.tap(button('Submit'));
+    await settleFrames(tester);
+    expect(find.text('Not connected. Your answer was not sent.'), findsOneWidget);
+    await reconnect(tester, openPrompts: [deckPrompt]);
+    await tester.pump(const Duration(seconds: 6));
+    await tester.pumpAndSettle();
+    expect(find.text('YOUR ANSWERS'), findsOneWidget);
+    await tester.tap(button('Submit'));
+    await settleFrames(tester);
+    final a = channels.last.messages.whereType<AnswerPrompt>().single.answer as QuestionAnswer;
+    expect(a.answers, {'Which color?': 'Blue', 'Which size?': 'Small'});
+  });
+
+  testWidgets('a card closed elsewhere says so', (tester) async {
+    await open(tester, state: SessionState.waitingPermission);
+    await hostSends(tester, const PromptOpened(sessionId: 's1', prompt: bashPrompt));
+    expect(find.text('Claude wants to use Bash'), findsOneWidget);
+    await hostSends(tester, const PromptClosed(sessionId: 's1', promptId: 'r1'));
+    expect(find.text('Claude wants to use Bash'), findsNothing);
+    expect(find.text('Answered elsewhere'), findsOneWidget);
   });
 
   testWidgets('already_answered_elsewhere_removes_the_card', (tester) async {

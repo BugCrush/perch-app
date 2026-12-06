@@ -81,7 +81,7 @@ void main() {
     expect(push.asked, 1);
   });
 
-  testWidgets('a tap while running opens that session; one for an unknown machine waits', (tester) async {
+  testWidgets('a tap while running opens that session; one for a machine not on this phone is dropped', (tester) async {
     SharedPreferences.setMockInitialValues({
       MachineStore.key: jsonEncode([testMachine(id: 'mid-desk', label: 'Desk').toJson()])
     });
@@ -90,9 +90,109 @@ void main() {
     push.tapNotifier.value = const PushTap(machineId: 'mid-other', sessionId: 's9');
     await tester.pumpAndSettle();
     expect(find.byType(SessionScreen), findsNothing);
+    expect(push.tapNotifier.value, isNull);
     push.tapNotifier.value = const PushTap(machineId: 'mid-desk', sessionId: 's2');
     await tester.pumpAndSettle();
     expect(tester.widget<SessionScreen>(find.byType(SessionScreen)).sessionId, 's2');
+  });
+
+  testWidgets('removing a machine closes its screens; a tap for it later is dropped', (tester) async {
+    SharedPreferences.setMockInitialValues({
+      MachineStore.key: jsonEncode([testMachine(id: 'mid-desk', label: 'Desk').toJson()])
+    });
+    await pumpApp(tester);
+    push.tapNotifier.value = const PushTap(machineId: 'mid-desk', sessionId: 's2');
+    await tester.pumpAndSettle();
+    expect(find.byType(SessionScreen), findsOneWidget);
+    final container = ProviderScope.containerOf(tester.element(find.byType(SessionScreen)));
+    await tester.runAsync(() => container.read(machinesProvider.notifier).remove('mid-desk'));
+    await tester.pumpAndSettle();
+    expect(find.byType(SessionScreen), findsNothing);
+    expect(find.byType(SessionsScreen), findsNothing);
+    expect(find.byType(HomeScreen), findsOneWidget);
+    expect(push.forgotten, ['mid-desk']);
+    // A notification of that machine still in the tray.
+    push.tapNotifier.value = const PushTap(machineId: 'mid-desk', sessionId: 's2');
+    await tester.pumpAndSettle();
+    expect(push.tapNotifier.value, isNull, reason: 'dropped, not left waiting');
+    expect(find.byType(SessionScreen), findsNothing);
+  });
+
+  testWidgets('pairing a machine again closes the screens on its old connection', (tester) async {
+    SharedPreferences.setMockInitialValues({
+      MachineStore.key: jsonEncode([testMachine(id: 'mid-1', label: 'Desk').toJson()])
+    });
+    await pumpApp(tester);
+    push.tapNotifier.value = const PushTap(machineId: 'mid-1', sessionId: 's2');
+    await tester.pumpAndSettle();
+    final container = ProviderScope.containerOf(tester.element(find.byType(SessionScreen)));
+    final link = PairingLink.parse(testLink(id: 'mid-1', name: 'Desk', lan: const ['192.168.1.30:8787']))!;
+    await tester.runAsync(() => container.read(machinesProvider.notifier).pair(link, replacing: 'mid-1'));
+    await tester.pumpAndSettle();
+    final shown = find.byType(SessionScreen);
+    if (shown.evaluate().isNotEmpty) {
+      // Still open only if it shows the machine's connection now.
+      expect(tester.widget<SessionScreen>(shown).connection, same(container.read(connectionsProvider).byId('mid-1')));
+    } else {
+      expect(find.byType(HomeScreen), findsOneWidget);
+    }
+  });
+
+  testWidgets('a tap for the session already in front leaves it as it is', (tester) async {
+    SharedPreferences.setMockInitialValues({
+      MachineStore.key: jsonEncode([testMachine(id: 'mid-desk', label: 'Desk').toJson()])
+    });
+    await pumpApp(tester);
+    push.tapNotifier.value = const PushTap(machineId: 'mid-desk', sessionId: 's2');
+    await tester.pumpAndSettle();
+    final before = tester.state(find.byType(SessionScreen));
+    push.tapNotifier.value = const PushTap(machineId: 'mid-desk', sessionId: 's2');
+    await tester.pumpAndSettle();
+    expect(push.tapNotifier.value, isNull, reason: 'taken');
+    expect(tester.state(find.byType(SessionScreen)), same(before), reason: 'not rebuilt from scratch');
+    await tapKey(tester, 'back');
+    expect(find.byType(SessionsScreen), findsOneWidget);
+    await tapKey(tester, 'back');
+    expect(find.byType(HomeScreen), findsOneWidget, reason: 'no second copy below it');
+  });
+
+  testWidgets('a tap opens on top of a half-answered card instead of closing it', (tester) async {
+    SharedPreferences.setMockInitialValues({
+      MachineStore.key: jsonEncode([testMachine(id: 'mid-desk', label: 'Desk').toJson()])
+    });
+    await pumpApp(tester);
+    channels.last.send(welcome);
+    await tester.runAsync(() => pump(50));
+    push.tapNotifier.value = const PushTap(machineId: 'mid-desk', sessionId: 's1');
+    await tester.pumpAndSettle();
+    await tester.runAsync(() => eventually(() => channels.last.messages.whereType<Subscribe>().isNotEmpty));
+    channels.last.send(const Events(sessionId: 's1', events: [], openPrompts: [
+      PromptRequest(promptId: 'toolu_q', kind: PromptKind.question, toolName: 'AskUserQuestion', input: {
+        'questions': [
+          {
+            'question': 'Which color?',
+            'header': 'Color',
+            'options': [
+              {'label': 'Red', 'description': ''},
+              {'label': 'Blue', 'description': ''}
+            ],
+            'multiSelect': false
+          }
+        ]
+      })
+    ]));
+    await tester.runAsync(() => pump(50));
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('Red'));
+    await tester.pumpAndSettle();
+    final deck = tester.state(find.byType(SessionScreen));
+    push.tapNotifier.value = const PushTap(machineId: 'mid-desk', sessionId: 's2');
+    await tester.pumpAndSettle();
+    expect(tester.widget<SessionScreen>(find.byType(SessionScreen)).sessionId, 's2');
+    await tapKey(tester, 'back');
+    await tapKey(tester, 'back');
+    expect(tester.state(find.byType(SessionScreen)), same(deck), reason: 'still there, as it was');
+    expect(find.text('YOUR ANSWERS'), findsOneWidget);
   });
 
   testWidgets('the session screen tells the host it is in front, and the background tells it nothing is', (tester) async {

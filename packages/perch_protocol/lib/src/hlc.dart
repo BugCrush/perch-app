@@ -6,6 +6,10 @@
 // Encoded as `<ms, 15 digits>-<counter, 6 digits>-<writer>`, so comparing the strings
 // orders them like the clocks (the relay compares the strings, never reads anything else).
 
+import 'dart:convert';
+
+import 'package:crypto/crypto.dart' as crypto;
+
 final _encoded = RegExp(r'^(\d{15})-(\d{6})-([^-]+)$');
 
 String _cleanWriter(String w) => w.replaceAll('-', '_');
@@ -20,6 +24,13 @@ class Hlc implements Comparable<Hlc> {
 
   /// Older than every real version.
   static const zero = Hlc._(0, 0, '0');
+
+  /// The largest counter the encoding holds (six digits); the clock moves to the next
+  /// millisecond instead of passing it.
+  static const maxCounter = 999999;
+
+  /// The smallest version after this one, written by [writer].
+  Hlc next(String writer) => counter < maxCounter ? Hlc(ms, counter + 1, writer) : Hlc(ms + 1, 0, writer);
 
   String encode() => '${ms.toString().padLeft(15, '0')}-${counter.toString().padLeft(6, '0')}-$writer';
 
@@ -49,6 +60,10 @@ class Hlc implements Comparable<Hlc> {
 
 /// One writer's clock.
 class HlcClock {
+  /// A version seen further than this ahead of the wall clock comes from a broken clock:
+  /// following it would pin this clock to its millisecond (only the counter moving).
+  static const maxAhead = Duration(days: 1);
+
   final String writer;
   final DateTime Function() _now;
   Hlc _last;
@@ -63,13 +78,21 @@ class HlcClock {
   /// A version newer than anything this clock has made or seen.
   Hlc tick() {
     final wall = _now().millisecondsSinceEpoch;
-    final ms = wall > _last.ms ? wall : _last.ms;
-    final counter = ms == _last.ms ? _last.counter + 1 : 0;
-    return _last = Hlc(ms, counter, writer);
+    if (wall > _last.ms) return _last = Hlc(wall, 0, writer);
+    return _last = _last.next(writer);
   }
 
   /// Takes note of a version seen elsewhere: the next tick goes past it.
+  /// One from further than [maxAhead] in the future is ignored.
   void observe(Hlc seen) {
+    if (seen.ms - _now().millisecondsSinceEpoch > maxAhead.inMilliseconds) return;
     if (seen > _last) _last = Hlc._(seen.ms, seen.counter, seen.writer);
   }
 }
+
+/// The version of a group taken from an older app's whole list (projects, the model table),
+/// which carries only the list's time. Two older apps may send different values with the
+/// same time: the writer names the content (a hash), so every device orders them the same
+/// way and the same value always gets the same version.
+Hlc legacyVersion(int ms, Object? value) =>
+    Hlc(ms, 0, 'legacy_${crypto.sha256.convert(utf8.encode(jsonEncode(value))).toString().substring(0, 16)}');

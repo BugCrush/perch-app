@@ -34,7 +34,10 @@ void main() {
   Future<void> show(WidgetTester tester, PromptRequest p) async {
     submitted = [];
     await tester.pumpWidget(glassApp(GlassScaffold(
-      child: ListView(padding: const EdgeInsets.all(12), children: [QuestionDeck(prompt: p, onSubmit: submitted.add)]),
+      child: ListView(padding: const EdgeInsets.all(12), children: [QuestionDeck(prompt: p, onSubmit: (a) {
+        submitted.add(a);
+        return true;
+      })]),
     )));
     await tester.pumpAndSettle();
   }

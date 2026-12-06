@@ -1,5 +1,6 @@
 // Attachments from the phone: safe names inside `perch-attachments/`, files written in pieces
 // and checked, nothing left behind on any refusal, and the folder kept out of git.
+import 'dart:async';
 import 'dart:io';
 import 'dart:math';
 
@@ -194,6 +195,96 @@ void main() {
       done.setLastModifiedSync(DateTime.now().subtract(const Duration(days: 30)));
       await store.sweep(tmp.path);
       expect(namesIn(d)..sort(), ['.partial-fresh', '2026-01-01_0000_a.png']);
+    });
+
+    test('sweepFolders deletes old partials in every given folder, once each', () async {
+      final a = Directory('${tmp.path}${sep}a')..createSync();
+      final b = Directory('${tmp.path}${sep}b')..createSync();
+      final none = Directory('${tmp.path}${sep}none')..createSync();
+      for (final f in [a, b]) {
+        final d = attachDir(f.path)..createSync();
+        File('${d.path}$sep.partial-old').writeAsStringSync('x');
+        File('${d.path}$sep.partial-old').setLastModifiedSync(DateTime.now().subtract(const Duration(hours: 2)));
+        File('${d.path}$sep.partial-fresh').writeAsStringSync('x');
+      }
+      await store.sweepFolders([a.path, b.path, a.path, none.path, '${tmp.path}${sep}missing', '']);
+      expect(namesIn(attachDir(a.path)), ['.partial-fresh']);
+      expect(namesIn(attachDir(b.path)), ['.partial-fresh']);
+      expect(attachDir(none.path).existsSync(), isFalse, reason: 'nothing is created');
+    });
+
+    test('cancelAll deletes the partial of every open upload', () async {
+      await store.begin(uploadId: 'u1', folder: tmp.path, name: 'a', size: 10);
+      await store.begin(uploadId: 'u2', folder: tmp.path, name: 'b', size: 10);
+      await store.add('u1', 0, bytesOf(5));
+      expect(namesIn(attachDir())..sort(), ['.partial-u1', '.partial-u2']);
+      await store.cancelAll();
+      expect(namesIn(attachDir()), isEmpty);
+      expect(store.isOpen('u1') || store.isOpen('u2'), isFalse);
+    });
+
+    test('two begins with the same upload id at once: one is refused, one partial', () async {
+      final both = await Future.wait([
+        store.begin(uploadId: 'same', folder: tmp.path, name: 'a', size: 4).then<Object>((u) => u, onError: (Object e) => e),
+        store.begin(uploadId: 'same', folder: tmp.path, name: 'b', size: 4).then<Object>((u) => u, onError: (Object e) => e),
+      ]);
+      expect(both.whereType<Upload>(), hasLength(1));
+      expect(both.whereType<AttachmentRefused>(), hasLength(1));
+      expect(namesIn(attachDir()), ['.partial-same']);
+      await store.add('same', 0, [1, 2, 3, 4]);
+      final path = await store.finish('same', hex([1, 2, 3, 4]));
+      expect(File('${tmp.path}$sep${path.replaceAll('/', sep)}').readAsBytesSync(), [1, 2, 3, 4]);
+    });
+
+    test('a refused begin after the id was reserved frees it again', () async {
+      final d = attachDir()..createSync();
+      d.deleteSync();
+      File(d.path).writeAsStringSync('not a folder');
+      await expectLater(store.begin(uploadId: 'r', folder: tmp.path, name: 'a', size: 4), throwsA(isA<AttachmentRefused>()));
+      File(d.path).deleteSync();
+      await store.begin(uploadId: 'r', folder: tmp.path, name: 'a', size: 4);
+      expect(store.isOpen('r'), isTrue);
+    });
+
+    test('git that hangs: the exclude is skipped after the timeout and the upload goes on', () async {
+      final logs = <String>[];
+      final hang = Completer<ProcessResult>();
+      final s = AttachmentStore(
+          clock: () => at, run: (e, a, {workingDirectory}) => hang.future, gitTimeout: const Duration(milliseconds: 100), log: logs.add);
+      final watch = Stopwatch()..start();
+      final u = await s.begin(uploadId: 'g', folder: tmp.path, name: 'a', size: 2);
+      expect(watch.elapsed, lessThan(const Duration(seconds: 3)));
+      expect(logs.single, contains('git'));
+      await s.add('g', 0, [1, 2]);
+      expect(await s.finish('g', hex([1, 2])), u.path);
+    });
+
+    test('a file made under the final name before finish is kept; the upload takes the next name', () async {
+      final u = await store.begin(uploadId: 'n', folder: tmp.path, name: 'a.txt', size: 2);
+      await store.add('n', 0, [1, 2]);
+      final theirs = File('${tmp.path}$sep${u.path.replaceAll('/', sep)}')..writeAsStringSync('theirs');
+      final path = await store.finish('n', hex([1, 2]));
+      expect(path, isNot(u.path));
+      expect(theirs.readAsStringSync(), 'theirs');
+      expect(File('${tmp.path}$sep${path.replaceAll('/', sep)}').readAsBytesSync(), [1, 2]);
+    });
+
+    test('a file made right after the name check is never overwritten', () async {
+      File? theirs;
+      final s = AttachmentStore(
+          clock: () => at,
+          beforeFinalName: (path) {
+            // Someone else writes a file of that name between the check and the move, once.
+            theirs ??= (File(path)..writeAsStringSync('theirs'));
+          });
+      final u = await s.begin(uploadId: 'n', folder: tmp.path, name: 'a.txt', size: 2);
+      await s.add('n', 0, [1, 2]);
+      final path = await s.finish('n', hex([1, 2]));
+      expect(theirs!.path, endsWith(u.path.split('/').last));
+      expect(theirs!.readAsStringSync(), 'theirs');
+      expect(path, endsWith('-2.txt'));
+      expect(File('${tmp.path}$sep${path.replaceAll('/', sep)}').readAsBytesSync(), [1, 2]);
+      expect(namesIn(attachDir()).where((n) => n.startsWith('.partial-')), isEmpty);
     });
 
     group('git', () {

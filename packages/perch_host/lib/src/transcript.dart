@@ -18,7 +18,13 @@ class TranscriptEvents extends TranscriptLine {
   /// sent from Perch, also through the inbox): the line's time. Null for everything else
   /// (Claude's replies, tool results, meta lines, other sessions' messages, summaries).
   final int? ownerPromptAtMs;
-  const TranscriptEvents(this.events, {this.ownerPromptAtMs});
+
+  /// The line's `uuid`, when it has one (the same line in a copied transcript has the same).
+  final String? uuid;
+
+  /// The Claude Code version that wrote the line (`version`), when it says.
+  final String? version;
+  const TranscriptEvents(this.events, {this.ownerPromptAtMs, this.uuid, this.version});
 }
 
 /// type "ai-title" -> aiTitle; or, with [custom], the name the owner gave the session
@@ -44,7 +50,10 @@ class TranscriptSkip extends TranscriptLine {
 /// transcript format changed.
 class TranscriptMalformed extends TranscriptLine {
   final String reason;
-  const TranscriptMalformed(this.reason);
+
+  /// The Claude Code version that wrote the line (`version`), when it says.
+  final String? version;
+  const TranscriptMalformed(this.reason, {this.version});
 }
 
 const _skippedUserPrefixes = ['<system-reminder>', '<command-name>', '<local-command', '<task-notification>'];
@@ -103,6 +112,17 @@ int? transcriptTimeMs(Object? v) {
 TranscriptLine parseTranscriptLine(String line, {String? parentToolUseId}) {
   final j = decodeJsonObject(line);
   if (j == null) return const TranscriptSkip();
+  final t = _parseLine(j, parentToolUseId);
+  final uuid = j['uuid'] is String && (j['uuid'] as String).isNotEmpty ? j['uuid'] as String : null;
+  final version = j['version'] is String && (j['version'] as String).isNotEmpty ? j['version'] as String : null;
+  if (t is TranscriptEvents && (uuid != null || version != null)) {
+    return TranscriptEvents(t.events, ownerPromptAtMs: t.ownerPromptAtMs, uuid: uuid, version: version);
+  }
+  if (t is TranscriptMalformed && version != null) return TranscriptMalformed(t.reason, version: version);
+  return t;
+}
+
+TranscriptLine _parseLine(Map<String, dynamic> j, String? parentToolUseId) {
   try {
     switch (j['type']) {
       case 'ai-title':

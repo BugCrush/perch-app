@@ -31,6 +31,42 @@ void main() {
     expect(c.last, t);
   });
 
+  test('a_far_future_version_does_not_pin_the_clock', () {
+    var now = 1000000;
+    final c = HlcClock('pc', now: () => DateTime.fromMillisecondsSinceEpoch(now));
+    c.observe(Hlc(now + 400 * 24 * 3600 * 1000, 5, 'broken'));
+    final t = c.tick();
+    expect(t.ms, now, reason: 'a year ahead is a broken clock, not a version to follow');
+    // Within a day ahead is followed as before.
+    c.observe(Hlc(now + 3600 * 1000, 5, 'fast'));
+    expect(c.tick().ms, now + 3600 * 1000);
+  });
+
+  test('the_counter_never_passes_six_digits', () {
+    final c = HlcClock('pc', now: () => DateTime.fromMillisecondsSinceEpoch(5000));
+    c.observe(Hlc(5000, Hlc.maxCounter - 1, 'other'));
+    final a = c.tick();
+    expect(a.counter, Hlc.maxCounter);
+    final b = c.tick();
+    expect(b.ms, 5001);
+    expect(b.counter, 0);
+    expect(b > a, isTrue);
+    expect(Hlc.parse(b.encode()), b);
+    expect(Hlc.parse(a.encode()), a);
+    expect(Hlc(5000, Hlc.maxCounter, 'x').next('y'), Hlc(5001, 0, 'y'));
+    expect(Hlc(5000, 3, 'x').next('y'), Hlc(5000, 4, 'y'));
+  });
+
+  test('versions_for_an_older_apps_whole_list_tie_break_on_the_content', () {
+    final a = legacyVersion(5000, {'name': 'A'});
+    final b = legacyVersion(5000, {'name': 'B'});
+    expect(a, isNot(b), reason: 'two older apps with the same time but different values');
+    expect(a.ms, 5000);
+    expect(legacyVersion(5000, {'name': 'A'}), a, reason: 'the same value gives the same version');
+    expect(Hlc.parse(a.encode()), a);
+    expect(a.writer, startsWith('legacy_'));
+  });
+
   test('ties_break_on_writer', () {
     expect(Hlc(1, 1, 'a').compareTo(Hlc(1, 1, 'b')), lessThan(0));
     expect(Hlc(1, 1, 'b').compareTo(Hlc(1, 1, 'a')), greaterThan(0));

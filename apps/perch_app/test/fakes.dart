@@ -49,7 +49,10 @@ class _FakeSink implements WebSocketSink {
 /// A WebSocketChannel backed by an in-memory StreamChannel.
 class FakeWebSocket with StreamChannelMixin<dynamic> implements WebSocketChannel {
   final StreamChannel<dynamic> inner;
-  FakeWebSocket(this.inner);
+
+  /// The close code the other end closed with (null: none).
+  final int? Function()? closeCodeOf;
+  FakeWebSocket(this.inner, {this.closeCodeOf});
   @override
   Stream<dynamic> get stream => inner.stream;
   @override
@@ -59,7 +62,7 @@ class FakeWebSocket with StreamChannelMixin<dynamic> implements WebSocketChannel
   @override
   String? get protocol => null;
   @override
-  int? get closeCode => null;
+  int? get closeCode => closeCodeOf?.call();
   @override
   String? get closeReason => null;
 }
@@ -77,6 +80,16 @@ enum FakeMode {
 
   /// A host with another secret: it answers the hello, then cannot open the app's frames.
   wrongSecret,
+
+  /// Another Perch machine at this address: it refuses the hello at once (another machine
+  /// id), with the same `badKey` error frame a real host sends.
+  otherMachine,
+
+  /// Something else listening at a saved LAN address that answers the client hello with a
+  /// well-formed server hello (18 bytes are easy to fake) but holds no key: nothing it sends
+  /// afterwards opens (by default it sends nothing; with [FakeHostSide.impostorReplies] a
+  /// data frame of random bytes to every frame).
+  fakeServerHello,
 }
 
 /// The host side of one fake connection: it runs the host end of the encrypted channel.
@@ -102,8 +115,52 @@ class FakeHostSide {
   List<int>? usedKey;
   HostAccepted? _accepted;
 
-  FakeHostSide(this.controller, this.uri, this.mode, {this.deviceKeys = const []}) {
+  /// Answers what a live endpoint answers by itself: the relay's `pong` to a text `ping`,
+  /// and the host's devices list to `listDevices` (off by default: other tests count frames).
+  bool answerProbes;
+
+  /// Sent at once to the app's hello, as a live host answers it (null: the test answers).
+  HostMessage? answerHello;
+  bool _answeredHello = false;
+
+  /// Answers a hello already received with [m] (once), and every later one.
+  void answerHelloWith(HostMessage? m) {
+    answerHello = m;
+    if (m != null && !_answeredHello && !closedByClient && messages.whereType<Hello>().isNotEmpty) {
+      _answeredHello = true;
+      send(m);
+    }
+  }
+
+  void _onText(String text) {
+    frames.add(text);
+    final m = decodeClient(text);
+    if (answerProbes && m is ListDevices) send(const DevicesMessage(devices: []));
+    final hello = answerHello;
+    if (hello != null && m is Hello && !_answeredHello) {
+      _answeredHello = true;
+      send(hello);
+    }
+  }
+
+  /// [FakeMode.fakeServerHello]: answers each data frame with a random one.
+  bool impostorReplies;
+
+  /// The connection went half-open (the phone slept): nothing arrives either way, and the
+  /// app is not told.
+  bool dead = false;
+
+  /// Accepted, then closed at once with this code and nothing sent (a relay refusing the
+  /// device's token: 4033, 4034).
+  final int? closeWith;
+
+  FakeHostSide(this.controller, this.uri, this.mode,
+      {this.deviceKeys = const [], this.answerProbes = false, this.impostorReplies = false, this.closeWith}) {
     controller.local.stream.listen(_onFrame, onDone: () => closedByClient = true);
+    if (closeWith != null) {
+      controller.local.sink.close();
+      return;
+    }
     if (mode == FakeMode.refuse) {
       controller.local.sink.addError(Exception('connection refused'));
       controller.local.sink.close();
@@ -117,12 +174,30 @@ class FakeHostSide {
   }
 
   void _onFrame(dynamic f) {
+    if (dead || closeWith != null) return;
     raw.add(f as Object);
     if (mode == FakeMode.silent || mode == FakeMode.refuse) return;
-    if (f is String) return;
+    if (f is String) {
+      if (f == 'ping' && answerProbes) controller.local.sink.add('pong');
+      return;
+    }
     final bytes = Uint8List.fromList((f as List).cast<int>());
+    if (mode == FakeMode.fakeServerHello) {
+      if (bytes[0] == FrameType.clientHello) {
+        controller.local.sink
+            .add(Uint8List.fromList([FrameType.serverHello, channelVersion, ...randomBytes(handshakeNonceLength)]));
+      } else if (impostorReplies) {
+        controller.local.sink.add(Uint8List.fromList([FrameType.data, ...randomBytes(40)]));
+      }
+      return;
+    }
     final s = session;
     if (s == null) {
+      if (mode == FakeMode.otherMachine) {
+        controller.local.sink.add(errorFrame(ChannelErrors.badKey));
+        controller.local.sink.close();
+        return;
+      }
       final secret = mode == FakeMode.wrongSecret ? List.filled(32, 0xEE) : testSecret;
       final acc = HostHandshake.accept(secret: secret, machineId: _machineIdOf(bytes), frame: bytes);
       session = acc.session;
@@ -145,7 +220,7 @@ class FakeHostSide {
           final text = candidate.open(bytes);
           session = candidate;
           usedKey = k;
-          if (text != null) frames.add(text);
+          if (text != null) _onText(text);
           return;
         } on ChannelError {
           continue;
@@ -155,7 +230,7 @@ class FakeHostSide {
     _accepted = null;
     try {
       final text = s.open(bytes);
-      if (text != null) frames.add(text);
+      if (text != null) _onText(text);
     } on ChannelError {
       controller.local.sink.add(errorFrame(ChannelErrors.badKey));
       controller.local.sink.close();
@@ -163,6 +238,7 @@ class FakeHostSide {
   }
 
   void _seal(String text) {
+    if (dead) return;
     for (final f in session!.seal(text)) {
       controller.local.sink.add(f);
     }
@@ -182,7 +258,9 @@ class FakeHostSide {
   }
 
   /// Sends a frame as is (plaintext from an old host, or relay control text).
-  void sendRaw(Object frame) => controller.local.sink.add(frame);
+  void sendRaw(Object frame) {
+    if (!dead) controller.local.sink.add(frame);
+  }
 
   Future<void> close() => controller.local.sink.close();
 }
@@ -196,12 +274,40 @@ class FakeChannels {
 
   /// Device keys every fake host knows.
   List<List<int>> deviceKeys = [];
+
+  /// Every new endpoint answers probes ([FakeHostSide.answerProbes]).
+  bool answerProbes = false;
+
+  HostMessage? _answerHello;
+
+  /// What every endpoint (open now or later) answers the app's hello with at once, as a live
+  /// host does (null: the test answers by hand).
+  HostMessage? get answerHello => _answerHello;
+  set answerHello(HostMessage? m) {
+    _answerHello = m;
+    for (final h in hosts) {
+      h.answerHelloWith(m);
+    }
+  }
+
+  /// Every new [FakeMode.fakeServerHello] endpoint answers data frames with random ones.
+  bool impostorReplies = false;
+
+  /// A close code an endpoint closes with at once, by URI (null: none), as the relay refuses a
+  /// device's token ([FakeHostSide.closeWith]).
+  int? Function(Uri uri) closeWithFor = (_) => null;
   FakeChannels({FakeMode Function(Uri uri)? modeFor}) : modeFor = modeFor ?? ((_) => FakeMode.host);
 
   ChannelFactory get factory => (Uri uri) {
         final c = StreamChannelController<dynamic>(allowForeignErrors: false);
-        hosts.add(FakeHostSide(c, uri, modeFor(uri), deviceKeys: List.of(deviceKeys)));
-        return FakeWebSocket(c.foreign);
+        final closeWith = closeWithFor(uri);
+        hosts.add(FakeHostSide(c, uri, modeFor(uri),
+            deviceKeys: List.of(deviceKeys),
+            answerProbes: answerProbes,
+            impostorReplies: impostorReplies,
+            closeWith: closeWith)
+          ..answerHello = _answerHello);
+        return FakeWebSocket(c.foreign, closeCodeOf: closeWith == null ? null : () => closeWith);
       };
   FakeHostSide get last => hosts.last;
 

@@ -281,6 +281,20 @@ void main() {
       expect(await handlePushData(data(back()), [desk], FakeSink(), muted: (m, s) => true), isNull);
     });
 
+    test('claude code changed is about the machine and shows the words the host sealed', () async {
+      final note = PushNote(
+          title: 'Desk',
+          body: 'Claude Code 2.1.340 changed: Perch may not read it correctly',
+          machineId: desk.id,
+          sessionId: driftPushId,
+          kind: PushKinds.drift);
+      final sink = FakeSink();
+      expect(await handlePushData(data(note), [desk], sink), isNotNull);
+      expect(sink.shown.single.body, 'Claude Code 2.1.340 changed: Perch may not read it correctly');
+      expect(sink.buttons.single, isEmpty);
+      expect(PushTap.decode(sink.shown.single.payload)!.forMachine, isTrue);
+    });
+
     test('resumed differently has Stop and Open, and is left to the toast while the app is in front', () async {
       final note = PushNote(
           title: 'Desk', body: 'Docs resumed without the subagent', machineId: desk.id, sessionId: 's1', kind: PushKinds.resumedChanged);

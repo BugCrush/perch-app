@@ -18,6 +18,10 @@ import 'session_prefs.dart';
 /// How WebSockets are opened (overridden in tests).
 final channelFactoryProvider = Provider<ChannelFactory>((ref) => defaultChannelFactory);
 
+/// How connections watch their own link (main() turns it on; off in tests, where a timer
+/// of a connection's own would outlive a widget test).
+final linkWatchProvider = Provider<LinkWatch?>((ref) => null);
+
 /// The name this device gives itself when pairing.
 final deviceNameProvider = Provider<String>((ref) => 'Android');
 
@@ -101,7 +105,9 @@ class MachinesNotifier extends Notifier<List<Machine>> {
     final before = state.where((x) => x.id == m.id).firstOrNull ?? state.where((x) => x.id == replacing).firstOrNull;
     if (before?.alias != null) m = m.copyWith(alias: before!.alias);
     if (replacing != null && replacing != m.id) await remove(replacing);
-    ref.read(connectionsProvider).drop(m.id); // a new secret: start over
+    // A new pairing: the machine's connection starts over with it (the same object, so
+    // screens that hold it stay valid).
+    ref.read(connectionsProvider).repair(m);
     await add(m);
     return m;
   }
@@ -167,6 +173,9 @@ class ConnectionRegistry {
   /// The board this device keeps, synced with every machine that keeps it too.
   final BoardFile? boardFile;
 
+  /// How every connection watches its link (null: not at all).
+  final LinkWatch? watch;
+
   /// A sign-in finished on a machine (with its token): the phone keeps the account, whether
   /// or not the sheet that started it is still open.
   final Future<void> Function(AccountInfo account, String token)? onSignedIn;
@@ -178,6 +187,7 @@ class ConnectionRegistry {
       this.accounts,
       this.models,
       this.boardFile,
+      this.watch,
       this.onSignedIn});
 
   /// Every connected machine gets the model table (the owner changed it).
@@ -226,16 +236,21 @@ class ConnectionRegistry {
 
   HostConnection of(Machine m) {
     final existing = _byId[m.id];
-    if (existing != null &&
-        existing.machine.secret == m.secret &&
-        (m.deviceKey == null || m.deviceKey == existing.machine.deviceKey)) {
-      // Same pairing: keep the connection; take new addresses for the next connect. A copy
-      // saved before the connection got its device key keeps the key the connection has.
-      final key = existing.machine.deviceKey;
-      existing.machine = m.deviceKey == null && key != null ? m.copyWith(deviceKey: key) : m;
+    if (existing != null) {
+      if (existing.machine.secret == m.secret) {
+        // Same pairing: keep the connection; take new addresses for the next connect. The
+        // connection's device key, pairing proof and relay token choice are the live ones (it
+        // gets, drops and is re-paired first; a saved copy can lag behind it).
+        final live = existing.machine;
+        existing.machine = m.withKeys(
+            deviceKey: live.deviceKey, pairingProof: live.pairingProof, ownTokenRelay: live.ownTokenRelay);
+      } else {
+        // Another pairing of the same machine: the same connection (screens hold it)
+        // starts over with it.
+        existing.repair(m);
+      }
       return existing;
     }
-    existing?.dispose();
     final c = HostConnection(m,
         channelFactory: channelFactory,
         deviceName: deviceName,
@@ -243,7 +258,8 @@ class ConnectionRegistry {
         onMachineUpdated: onMachineUpdated,
         accountSource: accounts,
         modelSource: models,
-        boardFile: boardFile)
+        boardFile: boardFile,
+        watch: watch)
       ..appInForeground = _foreground;
     _byId[m.id] = c;
     c.resumeReports.listen((r) {
@@ -260,6 +276,10 @@ class ConnectionRegistry {
   }
 
   HostConnection? byId(String id) => _byId[id];
+
+  /// [m] was paired again: its connection (if there is one) starts over with the new
+  /// pairing, keeping the object.
+  void repair(Machine m) => _byId[m.id]?.repair(m);
   Iterable<HostConnection> get all => _byId.values;
 
   void drop(String id) => _byId.remove(id)?.dispose();
@@ -281,8 +301,13 @@ final connectionsProvider = Provider<ConnectionRegistry>((ref) {
       accounts: ref.watch(phoneAccountsProvider),
       models: ref.watch(boardStoreProvider),
       boardFile: ref.watch(boardFileProvider),
+      watch: ref.watch(linkWatchProvider),
       onSignedIn: (a, t) => ref.read(phoneAccountsProvider).put(a, t),
-      onMachineUpdated: (m) => Timer.run(() => ref.read(machinesProvider.notifier).updateFromHost(m)));
+      // Later, and only while the registry is alive (a pairing proof is made, and saved, on
+      // a connection's first hello: it can land just as the app or a test shuts down).
+      onMachineUpdated: (m) => Timer.run(() {
+            if (ref.mounted) ref.read(machinesProvider.notifier).updateFromHost(m);
+          }));
   ref.watch(boardStoreProvider)
     ..onTableChanged = r.syncModelTable
     ..onProjectsChanged = r.syncProjects;

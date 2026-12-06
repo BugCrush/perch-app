@@ -30,11 +30,15 @@ class ExternalSessions {
   /// Runs `<claude> agents --json`; [] on any failure.
   Future<List<SessionSummary>> list() async => [for (final e in await listEntries()) e.summary];
 
-  /// Like [list] with the extra fields. Remembers the result for [kill].
-  Future<List<ExternalEntry>> listEntries() async {
+  /// Like [list] with the extra fields; [] on any failure.
+  Future<List<ExternalEntry>> listEntries() async => await tryListEntries() ?? [];
+
+  /// Like [listEntries], but null when the listing failed (a non-zero exit, a timeout):
+  /// "no sessions" and "could not ask" are not the same. Remembers the result for [kill].
+  Future<List<ExternalEntry>?> tryListEntries() async {
     try {
       final r = await launcher.run(['agents', '--json']).timeout(const Duration(seconds: 20));
-      if (r.exitCode != 0) return [];
+      if (r.exitCode != 0) return null;
       final entries = withRegistryStatus(parseEntries('${r.stdout}'), configDir: claudeConfigDir());
       entries.addAll(await unlistedEntries({for (final e in entries) if (e.pid != null) e.pid!}));
       _last
@@ -42,7 +46,7 @@ class ExternalSessions {
         ..addEntries(entries.map((e) => MapEntry(e.summary.id, e)));
       return entries;
     } catch (_) {
-      return [];
+      return null;
     }
   }
 

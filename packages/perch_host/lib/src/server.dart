@@ -22,6 +22,7 @@ import 'host_accounts.dart';
 import 'host_board.dart';
 import 'host_state.dart';
 import 'relay_client.dart' show RelayClient;
+import 'relay_device_tokens.dart';
 import 'local_board.dart';
 import 'push_notifier.dart';
 import 'qr_render.dart';
@@ -33,7 +34,7 @@ import 'slash_commands.dart';
 import 'task_board.dart';
 import 'terminal_prompts.dart';
 
-const hostVersion = '1.1.0';
+const hostVersion = '1.2.0';
 
 /// Told to a phase 1 app (plaintext pairing code) before closing.
 const pairAgainMessage = 'This Perch host was updated. Remove this machine and pair again by scanning its QR code.';
@@ -108,12 +109,15 @@ abstract class RemoteTransport {
 class _Waiting {
   final PendingDevice request;
 
+  /// The hash of the [Hello.proof] that made the request (null: an older app sent none).
+  final String? proof;
+
   /// The app's connection while it waits (null: it went away; it gets its key when it
   /// comes back allowed).
   _Client? client;
   Timer? expiry;
   ApprovalPrompt? prompt;
-  _Waiting(this.request, {this.client});
+  _Waiting(this.request, {this.client, this.proof});
 }
 
 class PerchServer {
@@ -172,17 +176,21 @@ class PerchServer {
     this.boardDir,
     this.approvals,
     PushPoster? relayPoster,
+    RelayHttp? relayHttp,
     this.pairingWait = const Duration(minutes: 5),
+    this.keyPickupWindow = const Duration(days: 1),
     SlashCommandCatalog? commands,
     FileIndex? files,
     AttachmentStore? attachments,
     this.accessibility,
     this.onSwitch,
     this.switchCheck = const Duration(seconds: 10),
+    this.machineLoginRefresh = const Duration(minutes: 10),
   })  : commands = commands ?? SlashCommandCatalog(),
         files = files ?? FileIndex(),
         attachments = attachments ?? AttachmentStore(),
-        relayPoster = relayPoster ?? defaultPushPoster {
+        relayPoster = relayPoster ?? defaultPushPoster,
+        relayTokens = RelayDeviceTokens(state: state, http: relayHttp) {
     manager.machineName = machineName;
   }
 
@@ -199,6 +207,25 @@ class PerchServer {
 
   /// How often a pending switch checks whether the host is idle.
   final Duration switchCheck;
+
+  /// How often the machine's own Claude Code login is read again while a device is
+  /// connected (it may sign in or out at the terminal); a device connecting reads it too
+  /// when the last read is older than a tenth of this.
+  final Duration machineLoginRefresh;
+  Timer? _loginTimer;
+  DateTime? _loginReadAt;
+
+  void _readMachineLogin() {
+    final a = manager.accounts;
+    if (a == null) return;
+    _loginReadAt = DateTime.now();
+    unawaited(a.refreshMachineLogin().then((_) {}, onError: (Object _) {}));
+  }
+
+  void _readMachineLoginIfOld() {
+    final at = _loginReadAt;
+    if (at == null || DateTime.now().difference(at) >= machineLoginRefresh ~/ 10) _readMachineLogin();
+  }
   Timer? _switchTimer;
   bool _switching = false;
 
@@ -211,7 +238,13 @@ class PerchServer {
       if (_switching || !manager.quiet) return;
       _switching = true;
       _switchTimer?.cancel();
-      await go();
+      try {
+        await go();
+      } catch (_) {}
+      // Still here: the switch did not happen (a switching host exits). A later
+      // switch-when-idle starts over.
+      _switchTimer = null;
+      _switching = false;
     });
   }
 
@@ -221,6 +254,9 @@ class PerchServer {
     return {
       'machine': machineName,
       'version': hostVersion,
+      // Whether this host restarts into a new release by itself (`perch_host setup` asks
+      // only such a host on Windows: older ones left no host behind there).
+      'switches': onSwitch != null,
       'paired': state.everPaired,
       'accessibility': ?trusted,
       if (relay?.refusal case final why?) ...{
@@ -236,11 +272,21 @@ class PerchServer {
   /// Shows the Allow / Watch only / Deny dialog for a new device (null: none).
   final ApprovalPrompter? approvals;
 
-  /// Posts to the relay (dropping a removed device's push token).
+  /// Posts to the relay (dropping a removed device's push token at an older relay).
   final PushPoster relayPoster;
+
+  /// The per-device relay tokens this host registers ([RelayDeviceTokens]); call
+  /// [RelayDeviceTokens.registerAll] whenever the host has connected to the relay.
+  final RelayDeviceTokens relayTokens;
 
   /// How long a new app waits, connected, for its request to be decided.
   final Duration pairingWait;
+
+  /// How long after its approval a device whose request carried no [Hello.proof] (an older
+  /// app) may still pick up its key over the pairing secret (allowed while it was away).
+  /// Such a hello can come from anyone who has the pairing secret and the device id;
+  /// after this window the device asks again.
+  final Duration keyPickupWindow;
 
   /// What `/perch` in a terminal session asks (`/local/perch/<action>`).
   late final LocalBoard? localBoard = board == null
@@ -303,9 +349,17 @@ class PerchServer {
   /// Adding accounts with `claude setup-token` (null: not on this host).
   final AccountSignIns? signIns;
 
-  /// Which device asked for each account sign-in (its updates, with the token at the end,
-  /// go to that device only while it is connected).
-  final Map<String, _Client> _signInClients = {};
+  /// Which device (by id) asked for each open account sign-in: its updates, with the token
+  /// at the end, go to that device only, never to any other.
+  final Map<String, String> _signInDevices = {};
+
+  /// The latest step of each open sign-in (sent again when its device reconnects).
+  final Map<String, AccountSignInUpdate> _signInSteps = {};
+
+  /// Finished sign-ins whose device was away (the `done` carries the token): kept for that
+  /// device id for [heldSignInTime], handed over once when it connects again.
+  final Map<String, List<({AccountSignInUpdate update, DateTime at})>> _heldSignIns = {};
+  static const heldSignInTime = Duration(minutes: 15);
 
   /// Runs the self-test of a new Claude Code version (null: not available).
   final SelfTester? selfTester;
@@ -563,23 +617,14 @@ class PerchServer {
     final accounts = manager.accounts;
     if (accounts != null) {
       _subs.add(accounts.changes.listen((_) => _broadcast(accounts.message)));
-      unawaited(accounts.refreshMachineLogin());
+      _readMachineLogin();
+      _loginTimer = Timer.periodic(machineLoginRefresh, (_) {
+        if (connectedDevices > 0) _readMachineLogin();
+      });
     }
     final flows = signIns;
     if (flows != null) {
-      _subs.add(flows.updates.listen((u) {
-        final c = _signInClients[u.flowId];
-        if (c != null && !c.closed && c.authenticated) {
-          c.send(u);
-        } else {
-          _broadcast(u); // the device that asked went away: any of the owner's devices
-        }
-        if (u.state == AccountSignInStates.done ||
-            u.state == AccountSignInStates.failed ||
-            u.state == AccountSignInStates.cancelled) {
-          _signInClients.remove(u.flowId);
-        }
-      }));
+      _subs.add(flows.updates.listen(_signInUpdate));
     }
     manager.limits.perchTyping ??= (text) => notifier?.perchTyping(text);
     _refresh = Timer.periodic(pollInterval, (_) async {
@@ -605,6 +650,57 @@ class PerchServer {
     final frame = encodeHost(BoardRecordsFromHost(records: change.records));
     for (final c in _clients) {
       if (c.authenticated && c.boardSync && change.from != 'conn:${c.conn}') c.sendText(frame);
+    }
+  }
+
+  /// One step of an account sign-in: to the device that asked, never broadcast (the last
+  /// step carries the token). The other devices learn of a new account from the accounts
+  /// message. A device that went away gets its result when it connects again.
+  void _signInUpdate(AccountSignInUpdate u) {
+    final device = _signInDevices[u.flowId];
+    final end = u.state == AccountSignInStates.done ||
+        u.state == AccountSignInStates.failed ||
+        u.state == AccountSignInStates.cancelled;
+    if (end) {
+      _signInDevices.remove(u.flowId);
+      _signInSteps.remove(u.flowId);
+    } else {
+      _signInSteps[u.flowId] = u;
+    }
+    if (device == null) return;
+    final to = _signInTargets(device);
+    if (to.isNotEmpty) {
+      for (final c in to) {
+        c.send(u);
+      }
+    } else if (end) {
+      _pruneHeldSignIns();
+      (_heldSignIns[device] ??= []).add((update: u, at: DateTime.now()));
+    }
+  }
+
+  List<_Client> _signInTargets(String deviceId) =>
+      [for (final c in _clients) if (c.authenticated && !c.closed && c.full && c.deviceId == deviceId) c];
+
+  void _pruneHeldSignIns() {
+    final now = DateTime.now();
+    for (final list in _heldSignIns.values) {
+      list.removeWhere((h) => now.difference(h.at) > heldSignInTime);
+    }
+    _heldSignIns.removeWhere((_, list) => list.isEmpty);
+  }
+
+  /// A device connected: its finished sign-ins kept while it was away, and the current step
+  /// of its open ones.
+  void _resumeSignIns(_Client c) {
+    if (!c.full) return;
+    _pruneHeldSignIns();
+    for (final h in _heldSignIns.remove(c.deviceId) ?? const <({AccountSignInUpdate update, DateTime at})>[]) {
+      c.send(h.update);
+    }
+    for (final e in _signInDevices.entries.toList()) {
+      final step = _signInSteps[e.key];
+      if (e.value == c.deviceId && step != null) c.send(step);
     }
   }
 
@@ -740,7 +836,8 @@ class PerchServer {
       return;
     }
     if (msg == null) {
-      c.send(const ErrorMessage(code: ErrorCodes.badRequest, message: unknownMessageText));
+      // The ref still names the request (a newer message, or a field this host refuses).
+      c.send(const ErrorMessage(code: ErrorCodes.badRequest, message: unknownMessageText).withRef(clientRef(text)));
       return;
     }
     if (!c.full && !_watchAllowed(msg)) {
@@ -748,14 +845,15 @@ class PerchServer {
       if (!_isSync(msg)) {
         c.send(ErrorMessage(
             code: ErrorCodes.watchOnly,
-            message: 'This device can only watch. Change it at $machineName: perch_host devices full ${c.deviceId}.'));
+            message: 'This device can only watch. Change it at $machineName: perch_host devices full ${c.deviceId}.',
+            ref: msg.ref));
       }
       return;
     }
     try {
       await _handle(c, msg);
     } catch (e) {
-      c.send(_errorFor(e));
+      c.send(_errorFor(e).withRef(msg.ref));
     }
   }
 
@@ -763,6 +861,21 @@ class PerchServer {
 
   /// Requests to pair that wait for a decision, oldest first, by device id.
   final Map<String, _Waiting> _waiting = {};
+
+  /// At most this many requests wait at once, and at most [maxRequestsPerWindow] new ones
+  /// are taken in [requestWindow]: anyone with the pairing secret could otherwise fill the
+  /// desktop with dialogs.
+  static const maxWaitingRequests = 5;
+  static const maxRequestsPerWindow = 10;
+  static const requestWindow = Duration(minutes: 10);
+
+  /// When new requests were taken (within [requestWindow]).
+  final List<int> _requestTimes = [];
+
+  /// Devices denied lately (by id: when, and the proof their request carried): one whose
+  /// connection dropped before the answer is told when it comes back, without a new dialog.
+  final Map<String, ({int atMs, String? proof})> _denied = {};
+  static const deniedMemory = Duration(minutes: 10);
 
   final _deviceNotices = StreamController<String>.broadcast();
 
@@ -791,6 +904,7 @@ class PerchServer {
         permission: c.permission,
         boardSync: board != null,
         attachments: true,
+        refs: true,
       );
 
   /// The first message: lets the device in, makes it wait for approval, or refuses it.
@@ -811,6 +925,12 @@ class PerchServer {
         return;
       }
       state.confirmKey(rec.id);
+      // A newer app reaches the relay with its own token from now on: the relay gets its hash
+      // (once per run; again after a new key).
+      if (msg.relayToken) state.markRelayToken(rec.id);
+      if (rec.relayToken) unawaited(relayTokens.register(rec.id));
+      // The notification kinds this app shows (an older app names none: it gets none of them).
+      state.setPushKinds(rec.id, msg.pushKinds);
       c.permission = rec.permission;
       await _admit(c);
       return;
@@ -822,7 +942,8 @@ class PerchServer {
           'Update Perch on this device: $machineName only lets in apps that have their own key. Then pair again.');
       return;
     }
-    if (rec != null && !rec.keyed && rec.key != null) {
+    final proof = _proofHash(msg);
+    if (rec != null && !rec.keyed && rec.key != null && _mayPickUpKey(rec, proof)) {
       // Allowed, but it has not connected with its key yet (allowed while it was away, or
       // the connection that should have carried the key dropped): it gets its key now. This
       // connection stays on the pairing secret; once the device has used its key, only the
@@ -833,23 +954,70 @@ class PerchServer {
       await _admit(c);
       return;
     }
-    _request(c, msg);
+    _request(c, msg, proof);
+  }
+
+  /// The hash of the hello's proof (null: none).
+  static String? _proofHash(Hello msg) {
+    final p = msg.proof;
+    return p == null || p.isEmpty ? null : tokenHash(p);
+  }
+
+  static bool _sameProof(String? a, String? b) {
+    if (a == null || b == null || a.length != b.length) return false;
+    var diff = 0;
+    for (var i = 0; i < a.length; i++) {
+      diff |= a.codeUnitAt(i) ^ b.codeUnitAt(i);
+    }
+    return diff == 0;
+  }
+
+  /// Whether a pairing-secret hello with [proof] may be handed [rec]'s key. The device id
+  /// travels in the clear, so the id alone proves nothing: a request that carried a proof
+  /// needs the same proof; an older app's (none) only within [keyPickupWindow] of the
+  /// approval. Otherwise the hello only asks again.
+  bool _mayPickUpKey(DeviceRecord rec, String? proof) {
+    if (rec.proof != null) return _sameProof(rec.proof, proof);
+    return DateTime.now().millisecondsSinceEpoch - rec.approvedAtMs <= keyPickupWindow.inMilliseconds;
   }
 
   String _removedText() => '$machineName removed this device. Ask to pair again from the machine menu.';
 
   /// Puts [c] on the waiting list (or refreshes its request).
-  void _request(_Client c, Hello msg) {
+  void _request(_Client c, Hello msg, String? proof) {
     c.helloTimer?.cancel();
     final existing = _waiting[c.deviceId];
     if (existing != null) {
+      if (existing.proof != null && !_sameProof(existing.proof, proof)) {
+        // Another app with this device's id (it travels in the clear) and the pairing secret:
+        // the request, and the key it may bring, stay with the app that made it.
+        _refuse(c, ErrorCodes.pairingDenied, 'Another request to pair with this device id is waiting on .');
+        return;
+      }
       // The same device again (a reconnect): keep its request, follow the new connection.
+      // An older app sends no proof: nothing tells it from another app with its id.
       final old = existing.client;
       existing.client = c;
       if (old != null && old != c && !old.closed) _close(old);
       c.send(PairingPending(machineName: machineName));
       return;
     }
+    final nowMs = DateTime.now().millisecondsSinceEpoch;
+    final denied = _denied[c.deviceId];
+    if (denied != null && nowMs - denied.atMs < deniedMemory.inMilliseconds) {
+      // The same app (the same proof, or none on both sides) asking again right after a no.
+      if (denied.proof == null ? proof == null : _sameProof(denied.proof, proof)) {
+        _refuse(c, ErrorCodes.pairingDenied, 'This device was not allowed on $machineName.');
+        return;
+      }
+    }
+    _requestTimes.removeWhere((t) => nowMs - t >= requestWindow.inMilliseconds);
+    if (_waiting.length >= maxWaitingRequests || _requestTimes.length >= maxRequestsPerWindow) {
+      _refuse(c, ErrorCodes.tooManyAttempts,
+          'Too many devices are asking to pair with $machineName right now. Try again in a few minutes.');
+      return;
+    }
+    _requestTimes.add(nowMs);
     final w = _Waiting(
       PendingDevice(
         id: c.deviceId,
@@ -858,6 +1026,7 @@ class PerchServer {
         requestedAtMs: DateTime.now().millisecondsSinceEpoch,
       ),
       client: c,
+      proof: proof,
     );
     _waiting[c.deviceId] = w;
     w.expiry = Timer(pairingWait, () => _expire(w));
@@ -902,12 +1071,18 @@ class PerchServer {
     w.prompt?.cancel();
     final c = w.client;
     if (decision == DeviceDecisions.deny) {
+      _denied[r.id] = (atMs: DateTime.now().millisecondsSinceEpoch, proof: w.proof);
+      if (_denied.length > 100) _denied.remove(_denied.keys.first);
       if (c != null && !c.closed) _refuse(c, ErrorCodes.pairingDenied, 'This device was not allowed on $machineName.');
       _notice('Denied "${r.name}" (${shortDeviceId(r.id)}).');
       _devicesChanged();
       return;
     }
-    final rec = state.approveDevice(r.id, name: r.name, permission: decision);
+    _denied.remove(r.id);
+    final rec = state.approveDevice(r.id, name: r.name, permission: decision, proof: w.proof);
+    // A hash of an earlier key (or a revoke after a removal) at the relay would keep the
+    // device from picking its new key up there.
+    if (state.relayUrl != null) unawaited(relayTokens.release(r.id));
     try {
       state.markPaired();
     } catch (_) {}
@@ -937,7 +1112,8 @@ class PerchServer {
   /// Changes a device's permission; its live connections follow at once.
   void setDevicePermission(String idOrPrefix, String permission) {
     final d = _record(idOrPrefix);
-    state.setDevicePermission(d.id, permission);
+    final keyBefore = state.boardKeyVersion;
+    state.setDevicePermission(d.id, permission); // rotates the board key on a downgrade
     for (final c in _clients.toList()) {
       if (c.authenticated && !c.boardPage && c.deviceId == d.id) {
         c.permission = permission;
@@ -946,6 +1122,10 @@ class PerchServer {
     }
     _notice('"${d.name}" (${shortDeviceId(d.id)}) now has ${permission == DevicePermissions.full ? 'full control' : 'watch only'}.');
     _devicesChanged();
+    if (state.boardKeyVersion != keyBefore) {
+      _notice('The board key was replaced: the full-control devices get the new one.');
+      _boardKeyChanged();
+    }
   }
 
   void renameDevice(String idOrPrefix, String name) {
@@ -959,7 +1139,7 @@ class PerchServer {
     final d = _record(idOrPrefix);
     final before = state.boardKeyVersion;
     state.removeDevice(d.id); // rotates the board key
-    _cutOff(d.id);
+    _cutOff(d.id, revoke: d.relayToken);
     _notice('Removed "${d.name}" (${shortDeviceId(d.id)}).');
     _devicesChanged();
     if (state.boardKeyVersion != before) {
@@ -968,17 +1148,17 @@ class PerchServer {
     }
   }
 
-  void _cutOff(String id) {
+  /// [revoke]: the device's app used its own relay token (the relay keeps the shared token
+  /// out of its id from now on).
+  void _cutOff(String id, {required bool revoke}) {
     for (final c in _clients.toList()) {
       if (c.authenticated && !c.boardPage && c.deviceId == id) _refuse(c, ErrorCodes.deviceRemoved, _removedText());
     }
-    final url = state.relayUrl;
-    if (url == null) return;
-    unawaited(Future(() async {
-      try {
-        await relayPoster(relayHttpUri(url, state.machineId, 'devices/$id/push-token'),
-            {'Authorization': 'Bearer ${state.deviceToken}', 'Content-Type': 'application/json'}, '{"token":null}');
-      } catch (_) {}
+    if (state.relayUrl == null) return;
+    // The relay drops its token hash and push token (an older relay: the push token only).
+    final deviceToken = state.deviceToken;
+    unawaited(relayTokens.remove(id, revoke: revoke, dropPushToken: (uri) async {
+      await relayPoster(uri, {'Authorization': 'Bearer $deviceToken', 'Content-Type': 'application/json'}, '{"token":null}');
     }));
   }
 
@@ -1037,6 +1217,8 @@ class PerchServer {
       } catch (_) {}
     }
     await _sendSnapshot(c);
+    _resumeSignIns(c);
+    if (!c.boardPage) _readMachineLoginIfOld();
     if (!c.boardPage) _devicesChanged();
     if (!_deviceConnected.isClosed) _deviceConnected.add(c.deviceName);
   }
@@ -1141,6 +1323,11 @@ class PerchServer {
     unawaited(started.then((u) async {
       if (u == null || !identical(c.uploads[id], started)) return;
       final path = await attachments.finish(id, sha256);
+      if (c.closed || !identical(c.uploads[id], started)) {
+        // Cancelled or dropped while it got its name: the phone gave up on it, nothing stays.
+        _deleteQuietly(File('${u.folder}${Platform.pathSeparator}${path.replaceAll('/', Platform.pathSeparator)}'));
+        return;
+      }
       c.uploads.remove(id);
       files.forget(u.folder); // the @ list shows it at once
       c.send(AttachDone(uploadId: id, path: path));
@@ -1151,6 +1338,12 @@ class PerchServer {
         _attachFailed(c, id, e);
       }
     }));
+  }
+
+  static void _deleteQuietly(File f) {
+    try {
+      if (f.existsSync()) f.deleteSync();
+    } catch (_) {}
   }
 
   void _attachFailed(_Client c, String id, Object e) {
@@ -1164,8 +1357,21 @@ class PerchServer {
     final open = Map.of(c.uploads);
     c.uploads.clear();
     for (final e in open.entries) {
-      unawaited(e.value.then((_) => attachments.cancel(e.key), onError: (_) {}));
+      late final Future<void> drop;
+      drop = e.value.then((_) => attachments.cancel(e.key), onError: (_) {}).whenComplete(() => _drops.remove(drop));
+      _drops.add(drop);
     }
+  }
+
+  /// Uploads being dropped (their partial files deleted): [close] waits for them.
+  final Set<Future<void>> _drops = {};
+
+  /// Deletes partial files older than an hour in `perch-attachments/` of every session folder
+  /// the host knows (left by a host that stopped or crashed mid-upload). Run once at start.
+  Future<void> sweepAttachmentPartials() async {
+    try {
+      await attachments.sweepFolders(await manager.recentFolders());
+    } catch (_) {}
   }
 
   /// What a watch-only device may send.
@@ -1262,10 +1468,12 @@ class PerchServer {
       case RenameSession(:final sessionId, :final name):
         notifier?.perchTyping('/rename $name');
         final set = await manager.rename(sessionId, name);
-        c.send(SessionActionDone(action: SessionActions.rename, sessionId: sessionId, message: 'Renamed to $set'));
+        c.send(SessionActionDone(
+            action: SessionActions.rename, sessionId: sessionId, message: 'Renamed to $set', ref: msg.ref));
       case DeleteSession(:final sessionId):
         await manager.delete(sessionId);
-        c.send(SessionActionDone(action: SessionActions.delete, sessionId: sessionId, message: 'Session deleted'));
+        c.send(SessionActionDone(
+            action: SessionActions.delete, sessionId: sessionId, message: 'Session deleted', ref: msg.ref));
         _broadcast(Sessions(sessions: await manager.list(), usage: manager.usage));
       case UsageLimitChoice(:final choice, :final sessionId, :final accountId, :final makeDefault):
         if (choice == LimitChoices.switchAccount) {
@@ -1286,14 +1494,28 @@ class PerchServer {
       case AccountSignIn():
         final flows = signIns;
         if (flows == null) throw StateError('This Perch host cannot add accounts.');
-        _signInClients[msg.flowId] = c;
-        await flows.handle(msg);
+        final owner = flows.isOpen(msg.flowId) ? _signInDevices[msg.flowId] : null;
+        if (owner != null && owner != c.deviceId) {
+          throw StateError('This account is being signed in from another device. Finish or cancel it there first.');
+        }
+        if (msg.action == AccountSignInActions.start || msg.action == AccountSignInActions.atMachine) {
+          _signInDevices[msg.flowId] = c.deviceId;
+        }
+        try {
+          await flows.handle(msg);
+        } finally {
+          if (!flows.isOpen(msg.flowId)) {
+            _signInDevices.remove(msg.flowId);
+            _signInSteps.remove(msg.flowId);
+          }
+        }
       case SwitchSessionAccount(:final sessionId, :final accountId):
         final s = await manager.switchAccount(sessionId, accountId);
         c.send(SessionActionDone(
             action: SessionActions.switchAccount,
             sessionId: s.id,
-            message: 'Restarted on ${_accounts().labelOf(accountId)} in a new terminal window'));
+            message: 'Restarted on ${_accounts().labelOf(accountId)} in a new terminal window',
+            ref: msg.ref));
         _broadcast(Sessions(sessions: await manager.list(), usage: manager.usage));
       case ListTasks():
         c.send(TasksMessage(tasks: _board().tasks));
@@ -1347,13 +1569,16 @@ class PerchServer {
           c.send(ProjectsMessage(projects: kept));
         }
       case SetSessionModel(:final sessionId, :final model):
-        if (model != null) notifier?.perchTyping('/model $model');
+        notifier?.perchTyping(SessionManager.modelCommand(model));
         final line = await manager.setModel(sessionId, model);
-        c.send(SessionActionDone(action: SessionActions.model, sessionId: sessionId, message: line));
+        c.send(SessionActionDone(action: SessionActions.model, sessionId: sessionId, message: line, ref: msg.ref));
       case ResumeSession(:final sessionId):
         final s = await manager.resume(sessionId);
         c.send(SessionActionDone(
-            action: SessionActions.resume, sessionId: s.id, message: 'Resumed in a terminal window on the machine'));
+            action: SessionActions.resume,
+            sessionId: s.id,
+            message: 'Resumed in a terminal window on the machine',
+            ref: msg.ref));
         _broadcast(Sessions(sessions: await manager.list(), usage: manager.usage));
     }
   }
@@ -1385,10 +1610,12 @@ class PerchServer {
   void _legacyProjects(ProjectList list) {
     final b = board;
     if (b == null || list.updatedAtMs <= 0) return;
-    final v = Hlc(list.updatedAtMs, 0, 'legacy_app');
+    // Versions at the list's time; two older apps' lists with the same time tie-break on
+    // the content (the same on every device).
     b.board.mergeAll([
       for (final p in list.projects)
-        BoardRecord(RecordKinds.project, p.id, {for (final g in projectGroupValues(p).entries) g.key: BoardGroup(g.value, v)})
+        BoardRecord(RecordKinds.project, p.id,
+            {for (final g in projectGroupValues(p).entries) g.key: BoardGroup(g.value, legacyVersion(list.updatedAtMs, g.value))})
     ]);
   }
 
@@ -1396,10 +1623,9 @@ class PerchServer {
   void _legacyModels(ModelTable t) {
     final b = board;
     if (b == null || t.updatedAtMs <= 0) return;
-    final v = Hlc(t.updatedAtMs, 0, 'legacy_app');
     b.board.mergeAll([
       BoardRecord(RecordKinds.modelTable, modelTableRecordId,
-          {for (final g in modelTableGroups(t).entries) g.key: BoardGroup(g.value, v)})
+          {for (final g in modelTableGroups(t).entries) g.key: BoardGroup(g.value, legacyVersion(t.updatedAtMs, g.value))})
     ]);
   }
 
@@ -1420,6 +1646,7 @@ class PerchServer {
         TakeoverFailed(:final message) => ErrorMessage(code: ErrorCodes.takeoverFailed, message: message),
         CannotType(:final message) => ErrorMessage(code: ErrorCodes.cannotType, message: message),
         TerminalShowsDialog(:final message) => ErrorMessage(code: ErrorCodes.terminalDialog, message: message),
+        TypedNotSent(:final message) => ErrorMessage(code: ErrorCodes.typedNotSent, message: message),
         CannotAnswerInTerminal(:final message) =>
           ErrorMessage(code: ErrorCodes.cannotAnswerInTerminal, message: message),
         ArgumentError(:final message) => ErrorMessage(code: ErrorCodes.badRequest, message: '${message ?? e}'),
@@ -1473,17 +1700,19 @@ class PerchServer {
       ..secret = fresh.secret
       ..relayUrl = fresh.relayUrl
       ..relayInvite = fresh.relayInvite
+      ..relayReplaces = fresh.relayReplaces
       ..everPaired = fresh.everPaired
       ..machineName = fresh.machineName;
     // Devices changed by a CLI command with no host to ask (or by hand): removed ones are
     // cut off, changed permissions apply at once.
     final before = {for (final d in state.devices) d.id: d.permission};
+    final usedOwnToken = {for (final d in state.devices) d.id: d.relayToken};
     state.devices = fresh.devices;
     var devicesChanged = before.length != fresh.devices.length;
     for (final id in before.keys) {
       final now = state.device(id);
       if (now == null) {
-        if (!rotated) _cutOff(id);
+        if (!rotated) _cutOff(id, revoke: usedOwnToken[id] ?? false);
         devicesChanged = true;
       } else if (now.permission != before[id]) {
         devicesChanged = true;
@@ -1498,8 +1727,11 @@ class PerchServer {
     if (devicesChanged) _devicesChanged();
     if (state.boardKeyVersion != keyBefore) {
       _boardKeyChanged();
-    } else if (before.keys.any((id) => state.device(id) == null) && !rotated && state.rotateBoardKey()) {
-      _boardKeyChanged(); // a device removed by hand: the key moves on
+    } else if ((before.keys.any((id) => state.device(id) == null) ||
+            before.entries.any((e) => e.value == DevicePermissions.full && state.device(e.key)?.full == false)) &&
+        !rotated &&
+        state.rotateBoardKey()) {
+      _boardKeyChanged(); // a device removed or moved to watch only by hand: the key moves on
     }
     // Devices learn the hooks' state only in `welcome`: drop them so they reconnect (within
     // a second) and get a fresh one.
@@ -1542,6 +1774,7 @@ class PerchServer {
   Future<void> close() async {
     _refresh?.cancel();
     _switchTimer?.cancel();
+    _loginTimer?.cancel();
     for (final s in _subs) {
       await s.cancel();
     }
@@ -1549,6 +1782,11 @@ class PerchServer {
     await notifier?.dispose();
     await signIns?.dispose(); // closes any setup-token console still open
     _closeAll();
+    // Partial files of uploads in progress go before the host exits (Q, Ctrl-C).
+    try {
+      await Future.wait(_drops.toList()).timeout(const Duration(seconds: 5));
+      await attachments.cancelAll().timeout(const Duration(seconds: 5));
+    } catch (_) {}
     for (final w in _waiting.values) {
       w.expiry?.cancel();
       w.prompt?.cancel();

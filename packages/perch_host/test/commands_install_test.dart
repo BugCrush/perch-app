@@ -60,6 +60,37 @@ void main() {
     expect(module, contains('onPress={saveInviteCode}'));
   });
 
+  // The menu's module cannot run here (it runs inside Claude Code); these check its source.
+  test('the_menu_never_strands_a_started_task_and_keeps_the_focus_on_a_button_that_exists', () {
+    final module = claudePluginFiles['hooks/register.tsx']!;
+    String block(String from, String to) {
+      final a = module.indexOf(from);
+      expect(a, greaterThanOrEqualTo(0), reason: from);
+      final b = module.indexOf(to, a);
+      expect(b, greaterThan(a), reason: to);
+      return module.substring(a, b);
+    }
+
+    // Start: a message that could not be sent puts the task back and says so in a toast
+    // (the pane is closed by then).
+    final start = block('key="start"', 'Start in this session');
+    expect(start, contains('const from = t.column'));
+    final submit = start.indexOf('\$.prompt.submit');
+    expect(start.lastIndexOf('try {', submit), greaterThan(0));
+    final failed = start.substring(submit);
+    expect(failed, contains("api(\$, 'move', { taskId: tid, column: from })"));
+    expect(failed, contains('\$.ui.toast('));
+    // The focus ring moves when the view's buttons change.
+    expect(block('key="retry"', 'Try again'), contains('show(\$, view)'));
+    expect(block("api(\$, 'finish'", 'return ('), contains('show(\$, view)'));
+    expect(block('const asked = view', 'if (view.kind === \'home\')'), contains('show(\$, v)'));
+    // Pair while another action runs: asked for once that action ends, with a retry.
+    expect(block('const pairButton', 'Pair your phone'), contains('fetchPairing(\$)'));
+    expect(block('async function fetchPairing', '\n}\n'), contains('pairPending = true'));
+    expect(block('} finally {', '\n}\n'), contains('void fetchPairing(\$)'));
+    expect(module, contains('key="pair-again"'));
+  });
+
   test('install_writes_the_plugin_and_uninstall_removes_exactly_it', () {
     final settings = File('${config.path}${sep}settings.json')..writeAsStringSync('{"model":"opus"}');
     expect(installer.status().state, CommandState.notInstalled);
@@ -102,6 +133,23 @@ void main() {
     expect(Directory(aside!).existsSync(), isFalse);
     expect(installer.backupDir.existsSync(), isFalse);
     expect(File('${otherSkill.path}${sep}SKILL.md').existsSync(), isTrue);
+  });
+
+  test('a_failed_install_leaves_the_installed_plugin_as_it_was_and_leftovers_go_next_time', () {
+    installer.install();
+    final before = tree(installer.pluginDir);
+    // A file and a folder of the same name: writing the second fails half way.
+    final broken = CommandInstaller(configDir: config.path, files: {'a': 'x', 'a/b': 'y'});
+    expect(() => broken.install(), throwsA(isA<FileSystemException>()));
+    expect(tree(installer.pluginDir), before, reason: 'the plugin in use is untouched');
+    expect(installer.status().state, CommandState.installed);
+    expect(config.listSync().where((e) => e.path.contains('.perch-')), isEmpty);
+    // A killed install's folders are cleaned up by the next one.
+    Directory('${config.path}$sep.perch-staging-20260101000000').createSync();
+    Directory('${config.path}$sep.perch-old-20260101000000').createSync();
+    installer.install();
+    expect(config.listSync().where((e) => e.path.contains('.perch-')), isEmpty);
+    expect(installer.status().state, CommandState.installed);
   });
 
   test('an_install_from_an_older_host_is_outdated', () {

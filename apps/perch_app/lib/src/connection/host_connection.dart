@@ -86,7 +86,19 @@ class _Attempt {
 
   /// A quiet LAN try while on the relay.
   bool probe = false;
-  _Attempt(this.route, this.channel, this.handshake);
+
+  /// Opened with this device's own key (else the pairing secret: it asks to pair).
+  final bool keyed;
+
+  /// The app's hello went out on it.
+  bool helloSent = false;
+
+  /// Anything arrived on it (on the relay: the relay took the token).
+  bool heard = false;
+
+  /// A relay attempt made with this device's own relay token (else the shared one).
+  final bool ownRelayToken;
+  _Attempt(this.route, this.channel, this.handshake, {required this.keyed, this.ownRelayToken = false});
 
   void add(Object frame) {
     if (closed) return;
@@ -106,6 +118,47 @@ class _Attempt {
 }
 
 typedef ChannelFactory = WebSocketChannel Function(Uri uri);
+
+/// How a connection watches its own link (the app turns it on; tests and the notification
+/// buttons' one-off connections run without it, so no timer of its own outlives them).
+///
+/// A socket can die without a close while the phone sleeps (Doze cuts the network, the
+/// relay or the host gives up on it): the app then sat "online" with nothing arriving, or
+/// waited for a relay `hostOnline` that could never come.
+class LinkWatch {
+  /// A link quiet this long in the foreground is checked: the relay is sent `ping` (it
+  /// answers `pong` itself, without waking the machine's relay object or counting a
+  /// message), a LAN host is asked for its devices (a small answer every host gives).
+  final Duration quietCheck;
+
+  /// How long a check, or a new link's `welcome`, may take before the link counts as dead.
+  final Duration answerWithin;
+
+  /// How long a relay wait for the machine ("not connected to the relay") lasts before it
+  /// is started again from scratch (in case a `hostOnline` was missed).
+  final Duration waitingRetry;
+
+  const LinkWatch(
+      {this.quietCheck = const Duration(seconds: 30),
+      this.answerWithin = const Duration(seconds: 10),
+      this.waitingRetry = const Duration(minutes: 2)});
+}
+
+/// What the app says when a different Perch machine answers at one of this machine's LAN
+/// addresses (it cannot tell a reset of this machine from another machine there).
+const otherMachineMessage = 'At this machine\'s address another Perch machine answers. Perch keeps trying; '
+    'if Perch on this machine was reset (forget-devices), pair again by scanning its QR code.';
+
+/// The relay's close codes for a device socket it refused by token: this id wants its own
+/// token (the machine registered it), or the machine removed this device id.
+const relayCloseOwnTokenRequired = 4033;
+const relayCloseDeviceRevoked = 4034;
+
+/// What the app says when the relay has waited a long time for the machine (or the LAN says
+/// another machine is there): after `forget-devices` the machine has a new id and the relay
+/// waits for the old one forever.
+const resetHintMessage = 'The machine has not connected to the relay for a long time. If Perch on it was reset '
+    '(forget-devices), pair again by scanning its QR code.';
 
 WebSocketChannel defaultChannelFactory(Uri uri) => WebSocketChannel.connect(uri);
 
@@ -202,6 +255,13 @@ class HostConnection {
   /// Called when the host's `welcome` changed the machine's relay URL or LAN addresses.
   final void Function(Machine updated)? onMachineUpdated;
 
+  /// The link's own checks (null: none, as in tests).
+  final LinkWatch? watch;
+
+  /// How long the relay may say "the machine is not connected" before the app hints that
+  /// it may have been reset.
+  final Duration resetHintAfter;
+
   /// The owner's accounts, given to the host when it connects (null: none).
   AccountSource? accountSource;
 
@@ -225,6 +285,8 @@ class HostConnection {
       this.relayTimeout = const Duration(seconds: 10),
       this.lanRetryInterval = const Duration(seconds: 60),
       this.onMachineUpdated,
+      this.watch,
+      this.resetHintAfter = const Duration(minutes: 20),
       this.accountSource,
       this.modelSource,
       ProjectSource? projectSource,
@@ -425,11 +487,12 @@ class HostConnection {
   /// New sessions on this machine start on [accountId] ([machineLoginAccountId]: the
   /// machine's own login). Completes when the host has it.
   Future<void> setActiveAccount(String accountId) =>
-      _awaitAccounts(SetActiveAccount(accountId: accountId), (m) => m.activeAccountId == accountId);
+      _awaitAccounts((ref) => SetActiveAccount(accountId: accountId, ref: ref), (m) => m.activeAccountId == accountId);
 
-  Future<void> _awaitAccounts(ClientMessage m, bool Function(AccountsMessage m) done) async {
+  Future<void> _awaitAccounts(ClientMessage Function(String ref) build, bool Function(AccountsMessage m) done) async {
     if (_link.value != LinkState.online) throw const SessionActionFailed('Not connected to this machine.');
     if (!supportsAccounts) throw const SessionActionFailed(olderHostAccountsMessage);
+    final ref = newRequestRef();
     final finished = Completer<void>();
     final subs = <StreamSubscription<dynamic>>[
       _accountReplies.stream.listen((_) {
@@ -437,12 +500,12 @@ class HostConnection {
         if (now != null && done(now) && !finished.isCompleted) finished.complete();
       }),
       _errors.stream.listen((e) {
-        if (finished.isCompleted) return;
+        if (finished.isCompleted || !_answers(e, ref)) return;
         finished.completeError(SessionActionFailed(isUnknownMessageError(e) ? olderHostAccountsMessage : e.message));
       }),
     ];
     try {
-      _send(m);
+      _send(build(ref));
       await finished.future.timeout(actionTimeout,
           onTimeout: () => throw const SessionActionFailed('The machine did not answer. Try again.'));
     } finally {
@@ -453,11 +516,23 @@ class HostConnection {
   }
 
   /// One step of adding an account (the answers arrive on [signIns]; a refusal on [errors]).
-  void accountSignIn(AccountSignIn step) => _send(step);
+  void accountSignIn(AccountSignIn step) {
+    if (step.action == AccountSignInActions.start || step.action == AccountSignInActions.atMachine) {
+      _ownSignIns.add(step.flowId);
+    }
+    _send(step);
+  }
+
+  /// The sign-ins this device started here: only their steps (and tokens) are taken.
+  final Set<String> _ownSignIns = {};
+
+  /// Whether this device started the sign-in [flowId] on this machine and it is not over.
+  bool ownsSignIn(String flowId) => _ownSignIns.contains(flowId);
 
   /// Ends [sessionId] and resumes its conversation on [accountId] in a new terminal window.
   Future<String> switchSessionAccount(String sessionId, String accountId) =>
-      _act(SwitchSessionAccount(sessionId: sessionId, accountId: accountId), SessionActions.switchAccount);
+      _act(SessionActions.switchAccount, sessionId,
+          (ref) => SwitchSessionAccount(sessionId: sessionId, accountId: accountId, ref: ref));
 
   /// Sessions that resumed after a usage limit (a toast for those that changed).
   Stream<ResumeReport> get resumeReports => _resumeReports.stream;
@@ -467,18 +542,29 @@ class HostConnection {
   /// [SessionActionFailed] with what to tell the owner.
   Future<void> chooseLimit(String choice, {String? sessionId, String? accountId, bool makeDefault = false}) async {
     if (_link.value != LinkState.online) throw const SessionActionFailed('Not connected to this machine.');
+    // The host pushes the limit to every device whenever it changes: only a limit that
+    // shows this choice (or no longer has anything to choose for) is the answer.
+    bool shows(UsageLimit? l) {
+      if (!LimitChoices.lasting.contains(choice)) return true; // continue now, switch: done once answered
+      if (l == null) return true;
+      if (sessionId == null) return l.choice == choice;
+      return l.session(sessionId) == null || l.choiceFor(sessionId) == choice;
+    }
+
+    final ref = newRequestRef();
     final done = Completer<void>();
     final subs = <StreamSubscription<dynamic>>[
-      _limitReplies.stream.listen((_) {
-        if (!done.isCompleted) done.complete();
+      _limitReplies.stream.listen((l) {
+        if (!done.isCompleted && shows(l)) done.complete();
       }),
       _errors.stream.listen((e) {
-        if (done.isCompleted) return;
+        if (done.isCompleted || !_answers(e, ref, _limitErrors)) return;
         done.completeError(SessionActionFailed(isUnknownMessageError(e) ? olderHostLimitMessage : e.message));
       }),
     ];
     try {
-      _send(UsageLimitChoice(choice: choice, sessionId: sessionId, accountId: accountId, makeDefault: makeDefault));
+      _send(UsageLimitChoice(
+          choice: choice, sessionId: sessionId, accountId: accountId, makeDefault: makeDefault, ref: ref));
       await done.future.timeout(actionTimeout,
           onTimeout: () => throw const SessionActionFailed('The machine did not answer. Try again.'));
     } finally {
@@ -488,7 +574,29 @@ class HostConnection {
     }
   }
 
-  final _limitReplies = StreamController<void>.broadcast();
+  final _limitReplies = StreamController<UsageLimit?>.broadcast();
+
+  /// Whether [e] answers the request [ref]. A host that echoes refs names the request on its
+  /// errors: only that ref counts. An older host's errors carry none: a request then takes only
+  /// the errors it can cause ([codes]; null: any), not a card answered elsewhere or a message
+  /// that could not be typed (an unknown message is a badRequest).
+  static bool _answers(ErrorMessage e, String ref, [Set<String>? codes]) =>
+      e.ref != null ? e.ref == ref : (codes == null || codes.contains(e.code));
+
+  static const _limitErrors = {ErrorCodes.badRequest, ErrorCodes.noSuchSession, ErrorCodes.watchOnly};
+  static const _taskEditErrors = {ErrorCodes.badRequest, ErrorCodes.watchOnly};
+  static const _taskRunErrors = {
+    ErrorCodes.badRequest,
+    ErrorCodes.watchOnly,
+    ErrorCodes.noSuchSession,
+    ErrorCodes.sessionBusy,
+    ErrorCodes.readOnlySession,
+    ErrorCodes.spawnFailed,
+    ErrorCodes.cannotType,
+    ErrorCodes.terminalDialog,
+    ErrorCodes.typedNotSent,
+  };
+  static const _remotesErrors = {ErrorCodes.badRequest};
 
   // ------------------------------------------------------------ task board
 
@@ -527,9 +635,11 @@ class HostConnection {
 
   /// Sends [m] and completes when the host's tasks satisfy [done]; throws
   /// [SessionActionFailed] with what to tell the owner.
-  Future<void> _taskAct(ClientMessage m, bool Function(List<BoardTask> tasks) done) async {
+  Future<void> _taskAct(ClientMessage Function(String ref) build, bool Function(List<BoardTask> tasks) done,
+      {Set<String> errors = _taskEditErrors}) async {
     if (_link.value != LinkState.online) throw const SessionActionFailed('Not connected to this machine.');
     if (!canControl) throw const SessionActionFailed(watchOnlyMessage);
+    final ref = newRequestRef();
     final finished = Completer<void>();
     final subs = <StreamSubscription<dynamic>>[
       _taskReplies.stream.listen((_) {
@@ -537,12 +647,12 @@ class HostConnection {
         if (now != null && done(now) && !finished.isCompleted) finished.complete();
       }),
       _errors.stream.listen((e) {
-        if (finished.isCompleted) return;
+        if (finished.isCompleted || !_answers(e, ref, errors)) return;
         finished.completeError(SessionActionFailed(isUnknownMessageError(e) ? olderHostTasksMessage : e.message));
       }),
     ];
     try {
-      _send(m);
+      _send(build(ref));
       await finished.future.timeout(actionTimeout,
           onTimeout: () => throw const SessionActionFailed('The machine did not answer. Try again.'));
     } finally {
@@ -557,50 +667,52 @@ class HostConnection {
   /// Creates or edits a task on this machine; completes when the machine has it.
   Future<void> saveTask(BoardTask task) {
     final before = _tasks.value == null ? null : _task(_tasks.value!, task.id)?.updatedAtMs;
-    return _taskAct(SaveTask(task: task), (all) {
+    return _taskAct((ref) => SaveTask(task: task, ref: ref), (all) {
       final t = _task(all, task.id);
       return t != null && (before == null || t.updatedAtMs > before) && t.title == task.title.trim();
     });
   }
 
   Future<void> moveTask(String id, TaskColumn column) =>
-      _taskAct(MoveTask(taskId: id, column: column), (all) => _task(all, id)?.column == column);
+      _taskAct((ref) => MoveTask(taskId: id, column: column, ref: ref), (all) => _task(all, id)?.column == column);
 
-  Future<void> deleteTask(String id) => _taskAct(DeleteTask(taskId: id), (all) => _task(all, id) == null);
+  Future<void> deleteTask(String id) =>
+      _taskAct((ref) => DeleteTask(taskId: id, ref: ref), (all) => _task(all, id) == null);
 
   /// Sends the task to Claude (a new session, or [sessionId]); completes when the card is
   /// in progress.
   Future<void> runTask(String id, {String? sessionId}) {
     final before = _tasks.value == null ? null : _task(_tasks.value!, id)?.sentAtMs;
-    return _taskAct(RunTask(taskId: id, sessionId: sessionId), (all) {
+    return _taskAct((ref) => RunTask(taskId: id, sessionId: sessionId, ref: ref), (all) {
       final t = _task(all, id);
       return t != null && t.column == TaskColumn.inProgress && t.sentAtMs != null && t.sentAtMs != before;
-    });
+    }, errors: _taskRunErrors);
   }
 
   Future<void> sendTaskNotes(String id, String notes) {
     final before = _tasks.value == null ? null : _task(_tasks.value!, id)?.sentAtMs;
-    return _taskAct(TaskNotes(taskId: id, notes: notes), (all) {
+    return _taskAct((ref) => TaskNotes(taskId: id, notes: notes, ref: ref), (all) {
       final t = _task(all, id);
       return t != null && t.column == TaskColumn.inProgress && t.sentAtMs != before;
-    });
+    }, errors: _taskRunErrors);
   }
 
   /// The git remotes of the machine's known folders.
   Future<List<GitFolder>> gitRemotes() async {
     if (_link.value != LinkState.online) throw const SessionActionFailed('Not connected to this machine.');
+    final ref = newRequestRef();
     final done = Completer<List<GitFolder>>();
     final subs = <StreamSubscription<dynamic>>[
       _remotes.stream.listen((f) {
         if (!done.isCompleted) done.complete(f);
       }),
       _errors.stream.listen((e) {
-        if (done.isCompleted) return;
+        if (done.isCompleted || !_answers(e, ref, _remotesErrors)) return;
         done.completeError(SessionActionFailed(isUnknownMessageError(e) ? olderHostTasksMessage : e.message));
       }),
     ];
     try {
-      _send(const ListGitRemotes());
+      _send(ListGitRemotes(ref: ref));
       return await done.future.timeout(actionTimeout,
           onTimeout: () => throw const SessionActionFailed('The machine did not answer. Try again.'));
     } finally {
@@ -639,17 +751,18 @@ class HostConnection {
     final hit = _commandCache[sessionId];
     if (hit != null) return hit;
     if (_link.value != LinkState.online) return const [];
+    final ref = newRequestRef();
     final done = Completer<List<SlashCommandInfo>>();
     final subs = <StreamSubscription<dynamic>>[
       _commands.stream.listen((m) {
         if (m.sessionId == sessionId && !done.isCompleted) done.complete(m.commands);
       }),
       _errors.stream.listen((e) {
-        if (!done.isCompleted && isUnknownMessageError(e)) done.complete(const []);
+        if (!done.isCompleted && isUnknownMessageError(e) && _answers(e, ref)) done.complete(const []);
       }),
     ];
     try {
-      _send(ListCommands(sessionId: sessionId));
+      _send(ListCommands(sessionId: sessionId, ref: ref));
       final list = await done.future.timeout(actionTimeout, onTimeout: () => const []);
       if (list.isNotEmpty) _commandCache[sessionId] = list;
       return list;
@@ -667,17 +780,18 @@ class HostConnection {
   /// older host).
   Future<List<FileMention>?> listFiles(String sessionId, String query) async {
     if (_link.value != LinkState.online) return const [];
+    final ref = newRequestRef();
     final done = Completer<List<FileMention>?>();
     final subs = <StreamSubscription<dynamic>>[
       _files.stream.listen((m) {
         if (m.sessionId == sessionId && m.query == query && !done.isCompleted) done.complete(m.files);
       }),
       _errors.stream.listen((e) {
-        if (!done.isCompleted && isUnknownMessageError(e)) done.complete(null);
+        if (!done.isCompleted && isUnknownMessageError(e) && _answers(e, ref)) done.complete(null);
       }),
     ];
     try {
-      _send(ListFiles(sessionId: sessionId, query: query));
+      _send(ListFiles(sessionId: sessionId, query: query, ref: ref));
       return await done.future.timeout(actionTimeout, onTimeout: () => const []);
     } finally {
       for (final s in subs) {
@@ -693,17 +807,18 @@ class HostConnection {
   /// host does not answer in time.
   Future<SearchResults?> searchSessions(String query) async {
     if (_link.value != LinkState.online) return SearchResults(query: query, hits: const []);
+    final ref = newRequestRef();
     final done = Completer<SearchResults?>();
     final subs = <StreamSubscription<dynamic>>[
       _searches.stream.listen((m) {
         if (m.query == query && !done.isCompleted) done.complete(m);
       }),
       _errors.stream.listen((e) {
-        if (!done.isCompleted && isUnknownMessageError(e)) done.complete(null);
+        if (!done.isCompleted && isUnknownMessageError(e) && _answers(e, ref)) done.complete(null);
       }),
     ];
     try {
-      _send(SearchSessions(query: query));
+      _send(SearchSessions(query: query, ref: ref));
       return await done.future
           .timeout(const Duration(seconds: 15), onTimeout: () => SearchResults(query: query, hits: const []));
     } finally {
@@ -733,7 +848,7 @@ class HostConnection {
 
   /// Switches a running session's model ([model] null: the default).
   Future<String> setSessionModel(String sessionId, String? model) =>
-      _act(SetSessionModel(sessionId: sessionId, model: model), SessionActions.model);
+      _act(SessionActions.model, sessionId, (ref) => SetSessionModel(sessionId: sessionId, model: model, ref: ref));
 
   /// Sends [m] once the connection is online (now, or when it gets there within
   /// [within]); false when it did not.
@@ -778,11 +893,39 @@ class HostConnection {
   Timer? _probeTimer;
   Timer? _probeTimeout;
   bool _relayTried = false;
-  bool _badKey = false;
+
+  /// A LAN address refused the hello (another machine id there: another Perch machine at
+  /// a stale address, or this one reset). Not proof this device was removed.
+  bool _lanBadKey = false;
+
+  /// A LAN address finished the handshake, then refused this device's key (`badKey`).
+  /// Anyone at a stale address can say that: with a relay the relay decides; without one
+  /// it means what it meant before (pair again, or removed).
+  bool _lanKeyRefused = false;
+
+  /// The relay refused the hello: the machine behind it does not know this pairing.
+  bool _relayBadKey = false;
+
+  /// The relay already sent this connect back once for the other token (4033): a second
+  /// switch waits for the usual retry, so two tokens refused in turn cannot spin.
+  bool _relayTokenSwitched = false;
   String? _olderHost;
   Timer? _retry;
   Duration _backoff = const Duration(seconds: 1);
   bool _disposed = false;
+
+  /// [watch]'s timers: the quiet check, a check's answer, a new link's welcome.
+  Timer? _watchTimer;
+  Timer? _answerTimer;
+  Timer? _welcomeTimer;
+
+  /// When a frame last arrived on the link in use (or the relay wait).
+  DateTime _lastHeard = DateTime.now();
+
+  /// When the current relay wait began, and when the first one of this offline spell did
+  /// (for [resetHintAfter]; cleared once online).
+  DateTime? _waitingAt;
+  DateTime? _waitingSince;
 
   ValueListenable<LinkState> get link => _link;
 
@@ -804,6 +947,33 @@ class HostConnection {
       _send(SetDevicePermission(deviceId: deviceId, permission: permission));
   void renameDevice(String deviceId, String name) => _send(RenameDevice(deviceId: deviceId, name: name));
   void removeDevice(String deviceId) => _send(RemoveDevice(deviceId: deviceId));
+
+  /// The machine was paired again (a new pairing link: a new secret, or the same one after
+  /// this device was removed): takes [m] as it is (its device key too, or none) and starts
+  /// over. This object stays (the screens hold it), with its feeds, which resubscribe on
+  /// the welcome.
+  ///
+  /// A pairing link with another secret starts a new request to pair (a new proof, made
+  /// for its first hello); the same link scanned again while this device still asks with
+  /// the same secret keeps the proof, or the machine would take it for another app.
+  void repair(Machine m) {
+    if (_disposed) return;
+    final old = machine;
+    if (m.pairingProof == null &&
+        m.keyBytes == null &&
+        old.keyBytes == null &&
+        old.pairingProof != null &&
+        m.secret == old.secret) {
+      machine = m.copyWith(pairingProof: old.pairingProof);
+      onMachineUpdated?.call(machine); // saved again with the proof
+    } else {
+      machine = m;
+    }
+    _devices.value = null;
+    _waitingSince = null;
+    _backoff = const Duration(seconds: 1);
+    connect();
+  }
 
   /// After the machine removed this device (or forgot its key): drops the key and asks to
   /// pair again with the pairing secret (the machine must allow it).
@@ -837,32 +1007,46 @@ class HostConnection {
   /// Renames a session for Claude Code too; completes with the host's line, or throws
   /// [SessionActionFailed] with what to tell the owner.
   Future<String> renameSession(String sessionId, String name) =>
-      _act(RenameSession(sessionId: sessionId, name: name), SessionActions.rename);
+      _act(SessionActions.rename, sessionId, (ref) => RenameSession(sessionId: sessionId, name: name, ref: ref));
 
   /// Deletes a session for Claude Code too (ends it first if it runs).
-  Future<String> deleteSession(String sessionId) => _act(DeleteSession(sessionId: sessionId), SessionActions.delete);
+  Future<String> deleteSession(String sessionId) =>
+      _act(SessionActions.delete, sessionId, (ref) => DeleteSession(sessionId: sessionId, ref: ref));
 
   /// Resumes a session that is not running in a terminal window on the machine.
-  Future<String> resumeSession(String sessionId) => _act(ResumeSession(sessionId: sessionId), SessionActions.resume);
+  Future<String> resumeSession(String sessionId) =>
+      _act(SessionActions.resume, sessionId, (ref) => ResumeSession(sessionId: sessionId, ref: ref));
 
   /// How long a session menu action may take (a resume waits for the terminal window).
   Duration actionTimeout = const Duration(seconds: 90);
 
-  Future<String> _act(ClientMessage m, String action) async {
+  /// The actions whose [SessionActionDone] names the session asked for (a resume or an account
+  /// switch may answer with the session's new id).
+  static const _sameSessionActions = {SessionActions.rename, SessionActions.delete, SessionActions.model};
+
+  Future<String> _act(String action, String sessionId, ClientMessage Function(String ref) build) async {
     if (_link.value != LinkState.online) throw const SessionActionFailed('Not connected to this machine.');
     if (!canControl) throw const SessionActionFailed(watchOnlyMessage);
+    final ref = newRequestRef();
+    bool mine(SessionActionDone d) {
+      if (d.action != action) return false;
+      if (d.ref != null) return d.ref == ref;
+      // An older host: no ref; the session id still tells two deletes apart.
+      return !_sameSessionActions.contains(action) || d.sessionId == sessionId;
+    }
+
     final done = Completer<String>();
     final subs = <StreamSubscription<dynamic>>[
       _actionsDone.stream.listen((d) {
-        if (d.action == action && !done.isCompleted) done.complete(d.message);
+        if (mine(d) && !done.isCompleted) done.complete(d.message);
       }),
       _errors.stream.listen((e) {
-        if (done.isCompleted) return;
+        if (done.isCompleted || !_answers(e, ref)) return;
         done.completeError(SessionActionFailed(isUnknownMessageError(e) ? olderHostActionMessage : e.message));
       }),
     ];
     try {
-      _send(m);
+      _send(build(ref));
       return await done.future.timeout(actionTimeout,
           onTimeout: () => throw const SessionActionFailed('The machine did not answer. Try again.'));
     } finally {
@@ -885,12 +1069,14 @@ class HostConnection {
     return p == null ? null : (a.substring(0, i), p);
   }
 
-  /// The relay WebSocket URI for this device, or null without a relay.
+  /// The relay WebSocket URI for this device, or null without a relay. Its token is this
+  /// device's own once the relay asked for it ([Machine.usesOwnRelayToken]), else the
+  /// machine's shared one (older relays and hosts, and before this device has its key).
   Uri? get relayUri {
     final url = machine.relayUrl;
-    final secret = machine.secretBytes;
-    if (url == null || secret == null) return null;
-    return relaySocketUri(url, machine.id, 'device', {'d': deviceId, 't': relayDeviceToken(secret)});
+    final token = machine.relayToken;
+    if (url == null || token == null || machine.secretBytes == null) return null;
+    return relaySocketUri(url, machine.id, 'device', {'d': deviceId, 't': token});
   }
 
   /// Connects now: every LAN address at once (the first to finish the handshake wins);
@@ -898,7 +1084,10 @@ class HostConnection {
   /// again every [lanRetryInterval] and moves over quietly when it answers. Afterwards it
   /// reconnects by itself with 1s, 2s, 4s … max 15s backoff, but never when pairing is
   /// needed, the host is too old, or it stopped remote access.
-  void connect() {
+  ///
+  /// [quiet]: the state shown stays as it is until the new try settles (a relay wait
+  /// started again by [LinkWatch.waitingRetry]).
+  void connect({bool quiet = false}) {
     if (_disposed) return;
     _retry?.cancel();
     _closeAll();
@@ -906,9 +1095,13 @@ class HostConnection {
       _link.value = LinkState.needsPairing;
       return;
     }
-    _link.value = LinkState.connecting;
+    if (!quiet || _link.value == LinkState.online) _link.value = LinkState.connecting;
+    _startWatch();
     final gen = ++_generation;
-    _badKey = false;
+    _lanBadKey = false;
+    _lanKeyRefused = false;
+    _relayBadKey = false;
+    _relayTokenSwitched = false;
     _olderHost = null;
     _relayTried = false;
     for (final uri in lanUris) {
@@ -928,7 +1121,7 @@ class HostConnection {
     });
   }
 
-  void _start(LinkRoute route, Uri uri, int gen, {bool probe = false}) {
+  void _start(LinkRoute route, Uri uri, int gen, {bool probe = false, bool ownRelayToken = false}) {
     final secret = machine.channelSecret;
     if (secret == null) return;
     final WebSocketChannel ch;
@@ -938,7 +1131,8 @@ class HostConnection {
       _lastError.value = '$e';
       return;
     }
-    final a = _Attempt(route, ch, ClientHandshake(secret: secret, machineId: machine.id, deviceId: deviceId))
+    final a = _Attempt(route, ch, ClientHandshake(secret: secret, machineId: machine.id, deviceId: deviceId),
+        keyed: machine.keyBytes != null, ownRelayToken: ownRelayToken)
       ..probe = probe;
     (probe ? _probes : _pending).add(a);
     ch.ready.catchError((Object _) {});
@@ -953,6 +1147,8 @@ class HostConnection {
 
   void _onRaw(_Attempt a, dynamic frame, int gen) {
     if (gen != _generation || a.closed) return;
+    a.heard = true;
+    if (identical(a, _active) || identical(a, _waiting)) _lastHeard = DateTime.now();
     if (frame is String) {
       if (a.route == LinkRoute.relay) {
         _onRelayControl(a, frame);
@@ -986,6 +1182,10 @@ class HostConnection {
       return;
     }
     if (identical(a, _waiting)) return;
+    if (a.session != null) {
+      _onLanAnswer(a, bytes, gen);
+      return;
+    }
     try {
       a.session = a.handshake.finish(bytes);
     } on ChannelError catch (e) {
@@ -994,12 +1194,25 @@ class HostConnection {
         _probes.remove(a);
         return;
       }
-      if (e.reason == ChannelErrors.badKey) _badKey = true;
+      // Refused at the hello: the machine id there is not this machine's. On the LAN that
+      // can be another Perch machine at a stale address: only the relay (which reaches this
+      // machine id alone) or a refusal after the handshake says this device was removed.
+      if (e.reason == ChannelErrors.badKey) {
+        if (a.route == LinkRoute.lan) {
+          _lanBadKey = true;
+        } else {
+          _relayBadKey = true;
+        }
+      }
       _dropAttempt(a, gen);
       return;
     }
-    if (a.probe) {
-      _switchToLan(a);
+    if (a.route == LinkRoute.lan && (a.probe || _active == null)) {
+      // Anything listening at a saved LAN address can answer the handshake (its reply holds
+      // no proof of the key): the address counts only once a frame the host sealed with
+      // this device's key opens ([_onLanAnswer]). One hello at a time: two connections of
+      // the same device asking to pair would take the request from each other.
+      _helloToNext(a.probe ? _probes : _pending);
       return;
     }
     if (_active != null) {
@@ -1007,6 +1220,78 @@ class HostConnection {
       return;
     }
     _adopt(a);
+  }
+
+  /// The app's hello (with the pairing proof when [a] asks to pair with the secret; the
+  /// board page is let in over loopback without a request).
+  Hello _helloFor(_Attempt a) => Hello(
+      deviceName: deviceName,
+      pairing: 2,
+      proof: a.keyed || deviceId == boardPageDeviceId ? null : _pairingProof(),
+      // With its key, this app reaches the relay with its own token when the relay asks for
+      // it: the host may register that token (the board page never uses a relay).
+      relayToken: a.keyed && deviceId != boardPageDeviceId,
+      // The notifications this app shows that a 1.1.0 app did not: the host sends them only
+      // to apps that say so.
+      pushKinds: newerPushKinds);
+
+  /// The proof of this device's request to pair ([Machine.pairingProof]): made and saved
+  /// with the machine the first time it is needed.
+  String _pairingProof() {
+    final p = machine.pairingProof;
+    if (p != null) return p;
+    final made = newPairingProof();
+    _changed(machine.copyWith(pairingProof: made));
+    return made;
+  }
+
+  /// Sends the hello on [a] (not the link in use yet: a LAN address being confirmed).
+  void _sendHello(_Attempt a) {
+    final s = a.session;
+    if (s == null || a.closed || a.helloSent) return;
+    a.helloSent = true;
+    try {
+      for (final f in s.seal(encodeClient(_helloFor(a)))) {
+        a.add(f);
+      }
+    } catch (_) {}
+  }
+
+  /// Sends the hello on the first LAN attempt in [list] whose handshake is done, unless one
+  /// there already carries it.
+  void _helloToNext(List<_Attempt> list) {
+    if (list.any((x) => x.helloSent && !x.closed)) return;
+    final next = list.where((x) => !x.closed && x.session != null && x.route == LinkRoute.lan).firstOrNull;
+    if (next != null) _sendHello(next);
+  }
+
+  /// A frame on a LAN address whose handshake is done: if it opens, the host there holds
+  /// this device's key and the address is taken (the link, or the move from the relay);
+  /// otherwise the address is dropped and the next one (or the relay) is tried.
+  void _onLanAnswer(_Attempt a, Uint8List bytes, int gen) {
+    final String? text;
+    try {
+      text = a.session!.open(bytes);
+    } on ChannelError catch (e) {
+      a.close();
+      if (a.probe) {
+        _probes.remove(a);
+        _helloToNext(_probes);
+        return;
+      }
+      if (e.reason == ChannelErrors.badKey) _lanKeyRefused = true;
+      _dropAttempt(a, gen);
+      return;
+    }
+    if (a.probe) {
+      _switchToLan(a);
+    } else if (_active != null) {
+      _dropAttempt(a, gen);
+      return;
+    } else {
+      _adopt(a);
+    }
+    if (text != null) _onFrame(text);
   }
 
   /// `hostOffline` / `hostOnline` from the relay.
@@ -1026,14 +1311,33 @@ class HostConnection {
         }
         _pending.remove(a);
         _relayTimer?.cancel();
+        _welcomeTimer?.cancel();
         if (_waiting != null && !identical(_waiting, a)) _waiting!.close();
         _waiting = a;
-        _lastError.value = 'The machine is not connected to the relay.';
+        final now = DateTime.now();
+        _waitingAt = now;
+        _lastHeard = now;
+        final since = _waitingSince ??= now;
+        _lastError.value = _lanBadKey || now.difference(since) >= resetHintAfter
+            ? resetHintMessage
+            : 'The machine is not connected to the relay.';
         _link.value = LinkState.offline;
         _startProbing();
       case 'hostOnline':
-        if (identical(a, _waiting)) connect();
+        // The host (re)connected to the relay. Waiting for it: start now. On a link in use
+        // (or a handshake under way): the host lost this device's channel with its old
+        // relay socket and would never answer on it, so start a new handshake. An idle
+        // phone otherwise stayed "online" and received nothing.
+        if (identical(a, _waiting) || identical(a, _active) || _pending.contains(a)) _reconnectNow();
     }
+  }
+
+  /// Starts again at once, the backoff from the start.
+  void _reconnectNow({bool quiet = false}) {
+    if (_disposed) return;
+    _retry?.cancel();
+    _backoff = const Duration(seconds: 1);
+    connect(quiet: quiet);
   }
 
   void _adopt(_Attempt a) {
@@ -1047,26 +1351,42 @@ class HostConnection {
     if (_waiting != null && !identical(_waiting, a)) _waiting!.close();
     _waiting = null;
     _active = a;
+    _lastHeard = DateTime.now();
     _route.value = a.route;
     if (a.route == LinkRoute.relay) {
       _startProbing();
     } else {
       _stopProbing();
     }
-    _send(Hello(deviceName: deviceName, pairing: 2));
+    if (!a.helloSent) {
+      a.helloSent = true;
+      _send(_helloFor(a));
+    }
+    // A handshake whose welcome never comes (the socket died just after it) must not leave
+    // the link "connecting" for good.
+    final w = watch;
+    _welcomeTimer?.cancel();
+    if (w != null) {
+      _welcomeTimer = Timer(w.answerWithin, () {
+        if (identical(_active, a) && _link.value == LinkState.connecting) _linkDead(a);
+      });
+    }
   }
 
   void _dropAttempt(_Attempt a, int gen) {
     a.close();
     _pending.remove(a);
+    if (_active == null) _helloToNext(_pending);
     if (_pending.isEmpty && _active == null && _waiting == null) _lanFailed(gen);
   }
 
   void _attemptEnded(_Attempt a, int gen) {
     if (gen != _generation) return;
+    if (a.route == LinkRoute.relay && !a.probe && !a.heard && !a.closed && _relayRefusedToken(a)) return;
     if (a.probe) {
       a.closed = true;
       _probes.remove(a);
+      _helloToNext(_probes);
       return;
     }
     if (identical(a, _active) || identical(a, _waiting)) {
@@ -1082,11 +1402,44 @@ class HostConnection {
     _dropAttempt(a, gen);
   }
 
+  /// A relay attempt that ended before anything arrived: the relay may have refused its
+  /// token. 4033: this device id wants its own token (the machine registered it), so the
+  /// next try (at once, once per connect) uses it. 4034: the machine removed this device.
+  /// Anything else after a try with the own token (a refused upgrade shows no status): the
+  /// next try goes back to the shared token, which an older relay, or one whose machine
+  /// registered nothing, still takes; a relay that wants the own one says 4033 again.
+  /// True: handled here (the device is removed).
+  bool _relayRefusedToken(_Attempt a) {
+    final code = a.channel.closeCode;
+    final url = machine.relayUrl;
+    if (code == relayCloseDeviceRevoked) {
+      a.close();
+      _pending.remove(a);
+      _relayTimer?.cancel();
+      _setRemoved(machine.keyBytes != null
+          ? '$ownName removed this device.'
+          : '$ownName removed this device earlier. To pair again, use the same network as $ownName.');
+      return true;
+    }
+    if (code == relayCloseOwnTokenRequired) {
+      if (!a.ownRelayToken && machine.keyBytes != null && url != null) {
+        _changed(machine.copyWith(ownTokenRelay: url));
+        if (!_relayTokenSwitched) {
+          _relayTokenSwitched = true;
+          _relayTried = false; // the next relay try follows at once with the own token
+        }
+      }
+      return false;
+    }
+    if (a.ownRelayToken && machine.ownTokenRelay != null) _changed(machine.copyWith(clearOwnTokenRelay: true));
+    return false;
+  }
+
   /// No LAN address answered (or every answer was a refusal): the relay, if there is one.
   void _lanFailed(int gen) {
     if (gen != _generation || _active != null || _waiting != null) return;
     _lanTimer?.cancel();
-    if (_badKey) {
+    if (_relayBadKey) {
       _setNeedsPairing();
       return;
     }
@@ -1096,9 +1449,13 @@ class HostConnection {
       return;
     }
     final uri = relayUri;
+    if (uri == null && _lanKeyRefused) {
+      _setNeedsPairing();
+      return;
+    }
     if (uri != null && !_relayTried) {
       _relayTried = true;
-      _start(LinkRoute.relay, uri, gen);
+      _start(LinkRoute.relay, uri, gen, ownRelayToken: machine.usesOwnRelayToken);
       if (_pending.isEmpty) {
         _onDisconnected();
         return;
@@ -1114,6 +1471,7 @@ class HostConnection {
       });
       return;
     }
+    if (_lanBadKey || _lanKeyRefused) _lastError.value = otherMachineMessage;
     _onDisconnected();
   }
 
@@ -1154,7 +1512,8 @@ class HostConnection {
     });
   }
 
-  /// The LAN answered while on the relay: move over (welcome then resubscribes the feeds).
+  /// The LAN answered while on the relay, with a frame sealed with this device's key: move
+  /// over (welcome then resubscribes the feeds).
   void _switchToLan(_Attempt a) {
     _probes.remove(a);
     _stopProbing();
@@ -1163,9 +1522,15 @@ class HostConnection {
     _waiting = null;
     old?.close();
     _relayTimer?.cancel();
+    _retry?.cancel();
+    _answerTimer?.cancel();
     _active = a;
+    _lastHeard = DateTime.now();
     _route.value = LinkRoute.lan;
-    _send(Hello(deviceName: deviceName, pairing: 2));
+    if (!a.helloSent) {
+      a.helloSent = true;
+      _send(_helloFor(a));
+    }
   }
 
   void _setNeedsPairing() {
@@ -1189,6 +1554,8 @@ class HostConnection {
   void _closeAll() {
     _lanTimer?.cancel();
     _relayTimer?.cancel();
+    _answerTimer?.cancel();
+    _welcomeTimer?.cancel();
     _stopProbing();
     for (final a in _pending) {
       a.close();
@@ -1216,6 +1583,81 @@ class HostConnection {
     _retry = Timer(_backoff, connect);
     final next = _backoff * 2;
     _backoff = next > const Duration(seconds: 15) ? const Duration(seconds: 15) : next;
+  }
+
+  // ------------------------------------------------------------ watching the link
+
+  void _startWatch() {
+    final w = watch;
+    if (w == null || _watchTimer != null || _disposed) return;
+    // Ticks often enough to find a quiet link within about [LinkWatch.quietCheck].
+    final tick = w.quietCheck ~/ 2;
+    _watchTimer = Timer.periodic(tick > Duration.zero ? tick : w.quietCheck, (_) => _watchTick());
+  }
+
+  void _watchTick() {
+    final w = watch;
+    if (w == null || _disposed || !_foreground) return;
+    final now = DateTime.now();
+    final waitedAt = _waitingAt;
+    if (_waiting != null && waitedAt != null && now.difference(waitedAt) >= w.waitingRetry) {
+      // A missed hostOnline must not keep the phone waiting: ask the relay again.
+      _reconnectNow(quiet: true);
+      return;
+    }
+    if (_active != null || _waiting != null) {
+      if (now.difference(_lastHeard) >= w.quietCheck) _check();
+      return;
+    }
+    // Offline with nothing under way and no retry (should not happen): try again.
+    if (_link.value == LinkState.offline && _pending.isEmpty && !(_retry?.isActive ?? false)) _reconnectNow();
+  }
+
+  /// Asks the far end for any answer; none within [LinkWatch.answerWithin]: the link is dead.
+  void _check() {
+    final w = watch;
+    final a = _active ?? _waiting;
+    if (w == null || a == null || (_answerTimer?.isActive ?? false)) return;
+    if (a.route == LinkRoute.relay) {
+      a.add('ping'); // the relay's own `pong`, never forwarded to the host
+    } else if (_link.value == LinkState.online && a.session != null) {
+      _send(const ListDevices()); // never text on the LAN: the host closes on it
+    } else {
+      return;
+    }
+    final sent = DateTime.now();
+    _answerTimer = Timer(w.answerWithin, () {
+      if (_disposed || !identical(_active ?? _waiting, a)) return;
+      if (_lastHeard.isBefore(sent)) _linkDead(a);
+    });
+  }
+
+  /// [a] stopped answering (half-open after the phone slept): drop it and start again.
+  void _linkDead(_Attempt a) {
+    if (_disposed) return;
+    a.close();
+    if (identical(a, _active)) _active = null;
+    if (identical(a, _waiting)) _waiting = null;
+    _answerTimer?.cancel();
+    _welcomeTimer?.cancel();
+    _route.value = null;
+    _stopProbing();
+    _onDisconnected();
+  }
+
+  /// The app came back to the foreground: an offline link starts again at once (the retry
+  /// timer may be up to 15 s away, and a relay wait has none); a link that looks online is
+  /// checked now.
+  void _resumed() {
+    if (_disposed) return;
+    switch (_link.value) {
+      case LinkState.offline:
+        _reconnectNow();
+      case LinkState.online || LinkState.awaitingApproval:
+        _check();
+      default:
+        break;
+    }
   }
 
   void _send(ClientMessage m) {
@@ -1292,6 +1734,8 @@ class HostConnection {
         _hostProjects.value = null;
         _commandCache.clear();
         onlineSince = DateTime.now();
+        _welcomeTimer?.cancel();
+        _waitingSince = null;
         _link.value = LinkState.online;
         _backoff = const Duration(seconds: 1);
         if (focusedSession != null) _sendFocus();
@@ -1359,7 +1803,7 @@ class HostConnection {
         if (!_actionsDone.isClosed) _actionsDone.add(m);
       case UsageLimitMessage(:final limit):
         _usageLimit.value = limit;
-        if (!_limitReplies.isClosed) _limitReplies.add(null);
+        if (!_limitReplies.isClosed) _limitReplies.add(limit);
       case ResumeReport():
         if (!_resumeReports.isClosed) _resumeReports.add(m);
       case AccountsMessage():
@@ -1369,7 +1813,15 @@ class HostConnection {
           syncAccounts();
         }
         if (!_accountReplies.isClosed) _accountReplies.add(null);
-      case AccountSignInUpdate():
+      case AccountSignInUpdate(:final flowId, :final state):
+        // Only a sign-in this device started, on a connection that may control the machine:
+        // a token from any other is never taken.
+        if (!_ownSignIns.contains(flowId) || !canControl) return;
+        if (state == AccountSignInStates.done ||
+            state == AccountSignInStates.failed ||
+            state == AccountSignInStates.cancelled) {
+          _ownSignIns.remove(flowId);
+        }
         if (!_signIns.isClosed) _signIns.add(m);
       case TasksMessage(:final tasks):
         _tasks.value = List.unmodifiable(tasks);
@@ -1390,11 +1842,18 @@ class HostConnection {
       case PairingPending(:final machineName):
         if (machineName.isNotEmpty) _setOwnName(machineName);
         _lastError.value = 'Waiting for approval on $ownName. Allow this device there.';
+        _welcomeTimer?.cancel();
         _link.value = LinkState.awaitingApproval;
         _backoff = const Duration(seconds: 1);
       case DeviceKey(:final key, :final permission):
         _permission.value = permission;
-        if (key != machine.deviceKey) _changed(machine.copyWith(deviceKey: key));
+        // The key ends the request to pair: its proof is no longer needed.
+        if (key != machine.deviceKey || machine.pairingProof != null) {
+          // A new key: the relay takes the shared token for this id until the machine has
+          // registered the new key's token (the relay then says so with 4033).
+          _changed(machine.copyWith(
+              deviceKey: key, clearPairingProof: true, clearOwnTokenRelay: key != machine.deviceKey));
+        }
       case DevicesMessage(:final devices):
         _devices.value = m;
         final me = devices.where((d) => d.thisDevice).firstOrNull;
@@ -1436,12 +1895,21 @@ class HostConnection {
           name: (name == null || name.trim().isEmpty) ? null : name.trim(),
           model: (model == null || model.trim().isEmpty) ? null : model.trim(),
           accountId: accountId));
-  void send(String sessionId, String text) => _send(SendMessage(sessionId: sessionId, text: text));
-  void answer(String sessionId, String promptId, PromptAnswer answer) =>
-      _send(AnswerPrompt(sessionId: sessionId, promptId: promptId, answer: answer));
-  void interrupt(String sessionId) => _send(Interrupt(sessionId: sessionId));
+  /// Sends a message; returns its request ref (a newer host names it on the error that
+  /// answers it, so only the screen that sent it takes that error).
+  String send(String sessionId, String text) => _sendRef((ref) => SendMessage(sessionId: sessionId, text: text, ref: ref));
+  String answer(String sessionId, String promptId, PromptAnswer answer) =>
+      _sendRef((ref) => AnswerPrompt(sessionId: sessionId, promptId: promptId, answer: answer, ref: ref));
+  String interrupt(String sessionId) => _sendRef((ref) => Interrupt(sessionId: sessionId, ref: ref));
   void stopSession(String sessionId) => _send(StopSession(sessionId: sessionId));
-  void takeOver(String sessionId, {bool force = false}) => _send(TakeOver(sessionId: sessionId, force: force));
+  String takeOver(String sessionId, {bool force = false}) =>
+      _sendRef((ref) => TakeOver(sessionId: sessionId, force: force, ref: ref));
+
+  String _sendRef(ClientMessage Function(String ref) build) {
+    final ref = newRequestRef();
+    _send(build(ref));
+    return ref;
+  }
   void killAll() => _send(const KillAll());
 
   /// Turns the host's self-test of new Claude Code versions on or off.
@@ -1457,24 +1925,31 @@ class HostConnection {
     _send(ListDir(path: path));
   }
 
-  String? _focus;
+  /// The open session screens, oldest first (a screen can be pushed over another one, or
+  /// the same session opened twice): the top one is the session shown.
+  final List<String> _focusStack = [];
   bool _foreground = true;
+
+  String? get _focus => _focusStack.isEmpty ? null : _focusStack.last;
 
   /// The session this device shows now, as the host is told it (none in the background).
   String? get focusedSession => _foreground ? _focus : null;
 
-  /// A session screen opened: the host sends this device no notification for it.
+  /// A session screen opened: the host sends this device no notification for it. Each
+  /// call is matched by one [unfocusSession] when that screen closes.
   void focusSession(String sessionId) {
-    if (_focus == sessionId) return;
-    _focus = sessionId;
-    _sendFocus();
+    final before = _focus;
+    _focusStack.add(sessionId);
+    if (_focus != before) _sendFocus();
   }
 
-  /// That session screen closed.
+  /// That session screen closed: the screen below it (if any) is shown again.
   void unfocusSession(String sessionId) {
-    if (_focus != sessionId) return;
-    _focus = null;
-    _sendFocus();
+    final i = _focusStack.lastIndexOf(sessionId);
+    if (i < 0) return;
+    final before = _focus;
+    _focusStack.removeAt(i);
+    if (_focus != before) _sendFocus();
   }
 
   /// The app went to the background (false) or came back (true).
@@ -1482,6 +1957,7 @@ class HostConnection {
     if (_foreground == value) return;
     _foreground = value;
     _sendFocus();
+    if (value) _resumed();
   }
 
   void _sendFocus() {
@@ -1497,6 +1973,7 @@ class HostConnection {
       s.cancel();
     }
     _retry?.cancel();
+    _watchTimer?.cancel();
     _closeAll();
     for (final f in _feeds.values) {
       f._dispose();

@@ -335,6 +335,22 @@ void main() {
       expect(console.presses, ['keys:3', 'keys:Medium', 'enter']);
     });
 
+    test('an_other_answer_with_line_breaks_is_typed_on_one_line', () async {
+      append(toolUse('toolu_S2', 'AskUserQuestion', {
+        'questions': [q('Which size?', ['Small', 'Large'])]
+      }));
+      terminal(waitingFor: 'input needed');
+      console.currentScreen = screen('question_single_real.txt');
+      final p = (await card())!;
+      respond({
+        'keys:3': screen('question_other_chosen.txt'),
+        'keys:Medium please': screen('question_other_typed.txt'),
+        'enter': screen('idle_after_deny.txt'),
+      });
+      await manager.answerPrompt(sid, p.promptId, const QuestionAnswer({'Which size?': 'Medium\r\n please'}));
+      expect(console.presses, ['keys:3', 'keys:Medium please', 'enter']);
+    });
+
     test('question_set_answers_each_then_submits', () async {
       append(toolUse('toolu_M', 'AskUserQuestion', {
         'questions': [

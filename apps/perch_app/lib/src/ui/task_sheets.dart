@@ -484,22 +484,78 @@ Future<void> showNotesSheet(BuildContext context, BoardItem item) async {
     say(context, 'The machine this task runs on is not online.');
     return;
   }
-  final text = TextEditingController();
-  final notes = await showGlassSheet<String>(
-    context,
-    (ctx) => GlassSheet(children: [
-      ...sheetTitle('Send notes back', 'Typed into ${item.task.sessionName ?? 'its session'}; the card goes back to In progress.'),
-      const SizedBox(height: 12),
-      GlassField(key: const ValueKey('task-notes'), controller: text, label: 'Notes', minLines: 3, maxLines: 8, autofocus: true),
-      const SizedBox(height: 16),
-      Row(children: [
-        Expanded(child: GlassButton(label: 'Cancel', onTap: () => Navigator.of(ctx).pop())),
-        const SizedBox(width: 10),
-        Expanded(child: GlassButton(label: 'Send', warm: true, onTap: () => Navigator.of(ctx).pop(text.text.trim()))),
-      ]),
-    ]),
-  );
   // Not disposed here: the sheet still shows the field while it slides away.
-  if (notes == null || notes.isEmpty || !context.mounted) return;
-  await taskAct(context, () => c.sendTaskNotes(item.task.id, notes), done: 'Notes sent');
+  final text = TextEditingController();
+  int? sentAt() => c.tasks.value?.where((t) => t.id == item.task.id).firstOrNull?.sentAtMs;
+  // The machine took notes since [from] (an unknown time, between connections, says no).
+  bool tookSince(int? from) {
+    final now = sentAt();
+    return now != null && now != from;
+  }
+
+  String? error;
+  // After a send that seemed to fail: when the machine last took notes before it.
+  var failed = false;
+  int? failedFrom;
+  const arrived = '\u0000arrived';
+  while (true) {
+    final shownError = error;
+    BuildContext? sheet;
+    // Notes that seemed not to get there arrive after all (the machine answered late): the
+    // sheet goes by itself, so they are not sent twice.
+    void late() {
+      if (failed && tookSince(failedFrom) && sheet != null && sheet!.mounted) {
+        Navigator.of(sheet!).pop(arrived);
+      }
+    }
+
+    c.tasks.addListener(late);
+    final notes = await showGlassSheet<String>(context, (ctx) {
+      sheet = ctx;
+      return GlassSheet(children: [
+        ...sheetTitle('Send notes back', 'Typed into ${item.task.sessionName ?? 'its session'}; the card goes back to In progress.'),
+        const SizedBox(height: 12),
+        GlassField(
+            key: const ValueKey('task-notes'),
+            controller: text,
+            label: 'Notes',
+            minLines: 3,
+            maxLines: 8,
+            autofocus: true,
+            error: shownError),
+        const SizedBox(height: 16),
+        Row(children: [
+          Expanded(child: GlassButton(label: 'Cancel', onTap: () => Navigator.of(ctx).pop())),
+          const SizedBox(width: 10),
+          Expanded(child: GlassButton(label: 'Send', warm: true, onTap: () => Navigator.of(ctx).pop(text.text.trim()))),
+        ]),
+      ]);
+    });
+    c.tasks.removeListener(late);
+    if (notes == arrived) {
+      if (context.mounted) say(context, 'Notes sent');
+      return;
+    }
+    if (notes == null || notes.isEmpty || !context.mounted) return;
+    // When the machine last took notes for this task: if that moved while the answer was
+    // awaited (or after the wait ran out), the notes got there.
+    final before = sentAt();
+    error = null;
+    try {
+      await c.sendTaskNotes(item.task.id, notes);
+    } on SessionActionFailed catch (e) {
+      error = e.message;
+    } on StateError catch (e) {
+      error = e.message;
+    }
+    if (!context.mounted) return;
+    if (error == null || tookSince(before)) {
+      say(context, 'Notes sent');
+      return;
+    }
+    // Not sent: the sheet comes back with the notes, to send again (or not) by hand.
+    error = 'Not sent: $error';
+    failed = true;
+    failedFrom = before;
+  }
 }

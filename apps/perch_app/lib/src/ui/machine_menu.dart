@@ -16,6 +16,7 @@ import 'glass/mosaic.dart';
 import 'glass/widgets.dart';
 import 'labels.dart';
 import 'glass/click.dart';
+import 'app_lock.dart' show confirmWithScreenLock;
 
 /// What the machine menu offers, in order. [control] false (a watch-only device): nothing
 /// that acts on the machine; [online]: the device list can be opened (full control only).
@@ -88,6 +89,9 @@ Future<void> showMachineMenu(BuildContext context, HostConnection connection) as
           lost: 'This phone forgets the machine and its pairing: its sessions, tasks and notifications are gone from '
               'this phone until you scan its QR code again. Nothing on the machine itself is deleted.',
           yes: 'Remove machine')) {
+        if (!context.mounted) return;
+        // Only a passed screen lock removes it (the owner's choice).
+        if (!await confirmWithScreenLock(context, 'Remove ${machineTitle(connection)} from Perch')) return;
         await machines.remove(id);
       }
   }

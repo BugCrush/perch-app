@@ -119,6 +119,7 @@ enum SessionMenuItem {
   model,
   pin,
   unpin,
+  shareImage,
   newHere,
   switchAccount,
   resume,
@@ -130,13 +131,21 @@ enum SessionMenuItem {
 /// The items of [s]'s menu. While the machine's usage [limit] pauses it, its own choice
 /// comes first.
 /// [accounts]: the machine has accounts to switch between (a running session can move).
-/// [control] false (a watch-only device): only what stays on this phone (mute, pin, hide).
+/// [control] false (a watch-only device): only what stays on this phone (mute, pin, share,
+/// hide).
+/// [shareImage]: the conversation is open (Share as image draws what it has loaded).
 List<SessionMenuItem> sessionMenuItems(SessionSummary s,
-        {required bool pinned, required bool muted, UsageLimit? limit, bool accounts = false, bool control = true}) =>
+        {required bool pinned,
+        required bool muted,
+        UsageLimit? limit,
+        bool accounts = false,
+        bool control = true,
+        bool shareImage = false}) =>
     !control
         ? [
             muted ? SessionMenuItem.unmute : SessionMenuItem.mute,
             pinned ? SessionMenuItem.unpin : SessionMenuItem.pin,
+            if (shareImage) SessionMenuItem.shareImage,
             if (!s.live) SessionMenuItem.hide,
           ]
         : [
@@ -146,6 +155,7 @@ List<SessionMenuItem> sessionMenuItems(SessionSummary s,
       SessionMenuItem.rename,
       if (s.live) SessionMenuItem.model,
       pinned ? SessionMenuItem.unpin : SessionMenuItem.pin,
+      if (shareImage) SessionMenuItem.shareImage,
       if (s.cwd.isNotEmpty) SessionMenuItem.newHere,
       if (accounts && s.live) SessionMenuItem.switchAccount,
       if (!s.live) SessionMenuItem.resume,
@@ -164,6 +174,7 @@ String sessionMenuLabel(SessionMenuItem i) => switch (i) {
       SessionMenuItem.model => 'Model…',
       SessionMenuItem.pin => 'Pin to top',
       SessionMenuItem.unpin => 'Unpin',
+      SessionMenuItem.shareImage => 'Share as image',
       SessionMenuItem.newHere => 'New session here…',
       SessionMenuItem.switchAccount => "Switch this session's account…",
       SessionMenuItem.resume => 'Resume',

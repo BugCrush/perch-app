@@ -59,10 +59,13 @@ class Phone {
   late SecureSession session;
   final _ready = Completer<void>();
 
-  Phone(PerchServer server, HostState state) {
-    final id = 'phone-${identityHashCode(this)}';
-    final rec = state.approveDevice(id, name: 'Phone', permission: DevicePermissions.full);
-    final hs = ClientHandshake(secret: rec.keyBytes!, machineId: state.machineId, deviceId: id);
+  final String id;
+  static var _count = 0;
+
+  Phone(PerchServer server, HostState state, {String? id, String permission = DevicePermissions.full})
+      : id = id ?? 'phone-${++_count}' {
+    final rec = state.approveDevice(this.id, name: 'Phone', permission: permission);
+    final hs = ClientHandshake(secret: rec.keyBytes!, machineId: state.machineId, deviceId: this.id);
     link.onFromHost = (f) {
       if (!_ready.isCompleted) {
         session = hs.finish(f);
@@ -120,7 +123,7 @@ class Host {
   late Directory dir;
   late HostState state;
   late MemoryTokenVault vault;
-  late HostAccounts accounts;
+  late CountingAccounts accounts;
   late AccountSignIns signIns;
   late SessionManager manager;
   late PerchServer server;
@@ -130,11 +133,11 @@ class Host {
   final List<ScriptedTokenConsole> tokenConsoles = [];
   var nextPid = 7000;
 
-  Future<void> start(Directory root, String name) async {
+  Future<void> start(Directory root, String name, {Duration machineLoginRefresh = const Duration(minutes: 10)}) async {
     dir = Directory('${root.path}$sep$name')..createSync();
     state = HostState.load(dir.path);
     vault = MemoryTokenVault();
-    accounts = HostAccounts(
+    accounts = CountingAccounts(
         vault: vault, store: state, launcher: fakeLauncher(env: {'FAKE_CLAUDE_AUTH_EMAIL': 'owner@example.com'}));
     signIns = AccountSignIns(
       accounts: accounts,
@@ -167,7 +170,13 @@ class Host {
       terminalPoll: const Duration(milliseconds: 20),
       limitTracker: fastTracker,
     )..endTimeout = const Duration(milliseconds: 500);
-    server = PerchServer(manager: manager, state: state, machineName: name, port: 0, signIns: signIns);
+    server = PerchServer(
+        manager: manager,
+        state: state,
+        machineName: name,
+        port: 0,
+        signIns: signIns,
+        machineLoginRefresh: machineLoginRefresh);
     await server.start();
   }
 
@@ -185,6 +194,17 @@ class Host {
     await server.close();
     await manager.dispose();
     await accounts.dispose();
+  }
+}
+
+/// Counts how often the machine's own login is read.
+class CountingAccounts extends HostAccounts {
+  CountingAccounts({required super.vault, super.store, required super.launcher});
+  int refreshes = 0;
+  @override
+  Future<MachineLogin> refreshMachineLogin() {
+    refreshes++;
+    return super.refreshMachineLogin();
   }
 }
 
@@ -321,5 +341,76 @@ void main() {
     expect(a.launches.last.environment[oauthTokenVariable], Platform.environment[oauthTokenVariable]);
     expect(a.accounts.activeId, machineLoginAccountId);
     expect(p.sawPlain('sk-ant'), isFalse);
+  });
+
+  test("the machine's own login is read again: when a device connects, and every so often while one is", () async {
+    b = Host();
+    await b.start(tmp, 'Laptop', machineLoginRefresh: const Duration(seconds: 2));
+    expect(b.accounts.refreshes, 1, reason: 'at start');
+    await Future<void>.delayed(const Duration(milliseconds: 300));
+    final p = Phone(b.server, b.state);
+    await p.hello();
+    await waitUntil(() => b.accounts.refreshes == 2);
+    await waitUntil(() => b.accounts.refreshes >= 3, timeout: const Duration(seconds: 6));
+  });
+
+  test('a finished sign-in whose device went away is never broadcast: it waits for that device', () async {
+    final asking = Phone(a.server, a.state, id: 'phone-asking');
+    await asking.hello();
+    asking.send(const AccountSignIn(flowId: 'acc-away', action: AccountSignInActions.atMachine, label: 'Away'));
+    await asking.next<AccountSignInUpdate>(where: (u) => u.state == AccountSignInStates.atMachine);
+    asking.link.close();
+    await waitUntil(() => a.server.connectedDevices == 0);
+
+    final other = Phone(a.server, a.state);
+    final watcher = Phone(a.server, a.state, permission: DevicePermissions.watch);
+    await other.hello();
+    await watcher.hello();
+    a.tokenConsoles.single.screen_ = tokenScreen();
+    await other.next<AccountsMessage>(where: (m) => m.accounts.any((x) => x.id == 'acc-away'));
+    await watcher.next<AccountsMessage>(where: (m) => m.accounts.any((x) => x.id == 'acc-away'));
+    await Future<void>.delayed(const Duration(milliseconds: 100));
+    for (final p in [other, watcher]) {
+      expect(p.received.whereType<AccountSignInUpdate>(), isEmpty, reason: 'no token for a device that did not ask');
+    }
+
+    // The asking device comes back: the result is handed to it once.
+    final back = Phone(a.server, a.state, id: 'phone-asking');
+    await back.hello();
+    final done = await back.next<AccountSignInUpdate>(where: (u) => u.state == AccountSignInStates.done);
+    expect(done.token, token);
+    final again = Phone(a.server, a.state, id: 'phone-asking');
+    await again.hello();
+    await Future<void>.delayed(const Duration(milliseconds: 100));
+    expect(again.received.whereType<AccountSignInUpdate>(), isEmpty, reason: 'delivered once');
+  });
+
+  test('another device cannot take over an open sign-in', () async {
+    final first = Phone(a.server, a.state);
+    final second = Phone(a.server, a.state);
+    await first.hello();
+    await second.hello();
+    first.send(const AccountSignIn(flowId: 'acc-work', action: AccountSignInActions.start, label: 'Work'));
+    await first.next<AccountSignInUpdate>(where: (u) => u.state == AccountSignInStates.url);
+    second.send(const AccountSignIn(flowId: 'acc-work', action: AccountSignInActions.start, label: 'Work'));
+    expect((await second.next<ErrorMessage>()).message, contains('another device'));
+    expect(a.tokenConsoles, hasLength(1));
+    expect(a.tokenConsoles.single.closed, isFalse);
+    second.send(const AccountSignIn(flowId: 'acc-work', action: AccountSignInActions.cancel));
+    await waitUntil(() => second.received.whereType<ErrorMessage>().length == 2);
+    expect(a.tokenConsoles.single.closed, isFalse);
+  });
+
+  test('reconnecting to an open sign-in: its current step again', () async {
+    final p = Phone(a.server, a.state, id: 'phone-re');
+    await p.hello();
+    p.send(const AccountSignIn(flowId: 'acc-re', action: AccountSignInActions.atMachine, label: 'Re'));
+    await p.next<AccountSignInUpdate>(where: (u) => u.state == AccountSignInStates.atMachine);
+    p.link.close();
+    await waitUntil(() => a.server.connectedDevices == 0);
+    final back = Phone(a.server, a.state, id: 'phone-re');
+    await back.hello();
+    final u = await back.next<AccountSignInUpdate>();
+    expect(u.state, AccountSignInStates.atMachine);
   });
 }

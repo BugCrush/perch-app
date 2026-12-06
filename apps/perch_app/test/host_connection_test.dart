@@ -1,3 +1,4 @@
+import 'dart:async';
 import 'dart:typed_data';
 
 import 'package:flutter_test/flutter_test.dart';
@@ -243,9 +244,13 @@ void main() {
       await eventually(() => feed.lastSeq == 4);
 
       lanUp = true; // the phone is back on the home network
-      await eventually(() => c.route.value == LinkRoute.lan, timeout: const Duration(seconds: 5));
-      final lan = channels.lastTo('ws://');
+      // The LAN asks with a hello; it is taken once the host's answer opens.
+      bool asked(FakeHostSide h) => !isRelay(h.uri) && h.messages.whereType<Hello>().isNotEmpty;
+      await eventually(() => channels.hosts.any(asked), timeout: const Duration(seconds: 5));
+      expect(c.route.value, LinkRoute.relay);
+      final lan = channels.hosts.lastWhere(asked);
       lan.send(relayWelcome);
+      await eventually(() => c.route.value == LinkRoute.lan);
       await eventually(() => lan.messages.whereType<Subscribe>().isNotEmpty);
       expect(lan.messages.first, isA<Hello>());
       expect(lan.messages.whereType<Subscribe>().single.afterSeq, 4);
@@ -342,6 +347,76 @@ void main() {
     expect(channels.last.messages.skip(1).map((m) => m.runtimeType.toString()).toList(),
         ['StartSession', 'SendMessage', 'AnswerPrompt', 'Interrupt', 'StopSession', 'TakeOver', 'KillAll']);
     expect((channels.last.messages[1] as StartSession).model, isNull);
+  });
+
+  group('requests and unrelated answers', () {
+    // The host's answers carry no request id: an error for something else (a card already
+    // answered, a message that could not be typed) or a pushed limit must not settle them.
+    late FakeHostSide host;
+    setUp(() async {
+      conn.actionTimeout = const Duration(milliseconds: 400);
+      conn.connect();
+      host = channels.last;
+      host.send(welcome);
+      await eventually(() => conn.link.value == LinkState.online);
+    });
+
+    test('a usage-limit choice ignores other errors and a limit that does not show it', () async {
+      final done = conn.chooseLimit(LimitChoices.wait, sessionId: 's1');
+      var settled = false;
+      unawaited(done.then((_) => settled = true, onError: (_) => settled = true));
+      await eventually(() => host.messages.whereType<UsageLimitChoice>().isNotEmpty);
+      host.send(const ErrorMessage(code: ErrorCodes.promptAlreadyAnswered, message: 'Already answered on another device'));
+      host.send(const ErrorMessage(code: ErrorCodes.cannotType, message: 'Cannot type into claude'));
+      // A push from before the choice took effect: s1 still continues.
+      host.send(const UsageLimitMessage(
+          limit: UsageLimit(sessions: [LimitedSession(id: 's1', name: 'Docs', claudeWaiting: true)])));
+      await pump(100);
+      expect(settled, isFalse);
+      host.send(const UsageLimitMessage(
+          limit: UsageLimit(sessions: [LimitedSession(id: 's1', name: 'Docs', claudeWaiting: true, override: 'wait')])));
+      await done;
+
+      final failing = conn.chooseLimit(LimitChoices.wait, sessionId: 'gone');
+      host.send(const ErrorMessage(code: ErrorCodes.noSuchSession, message: 'This session no longer exists.'));
+      await expectLater(failing, throwsA(isA<SessionActionFailed>()));
+    });
+
+    test('git remotes and task actions ignore errors their request cannot cause', () async {
+      final remotes = conn.gitRemotes();
+      host.send(const ErrorMessage(code: ErrorCodes.terminalDialog, message: 'A dialog shows in the terminal'));
+      host.send(const GitRemotesMessage(folders: [GitFolder(path: '/p', remote: 'git@x:y.git')]));
+      expect((await remotes).single.path, '/p');
+
+      final saving = conn.saveTask(const BoardTask(id: 't1', title: 'Write docs', cwd: '/p'));
+      await eventually(() => host.messages.whereType<SaveTask>().isNotEmpty);
+      host.send(const ErrorMessage(code: ErrorCodes.promptAlreadyAnswered, message: 'Already answered on another device'));
+      host.send(const TasksMessage(tasks: [BoardTask(id: 't1', title: 'Write docs', cwd: '/p', updatedAtMs: 5)]));
+      await saving;
+
+      final moving = conn.moveTask('t1', TaskColumn.done);
+      host.send(const ErrorMessage(code: ErrorCodes.badRequest, message: 'This task no longer exists.'));
+      await expectLater(moving, throwsA(isA<SessionActionFailed>()));
+    });
+  });
+
+  test('two stacked session screens: closing the top one gives the focus back to the one below', () async {
+    List<String?> focus() => [for (final m in channels.last.messages.whereType<FocusSession>()) m.sessionId];
+    conn.connect();
+    channels.last.send(welcome);
+    await eventually(() => conn.link.value == LinkState.online);
+    conn.focusSession('a'); // the conversation
+    conn.focusSession('b'); // a toast's Open pushed another one over it
+    conn.focusSession('a'); // and the first again (a notification tap)
+    conn.unfocusSession('a');
+    conn.unfocusSession('b');
+    await eventually(() => focus().length >= 4);
+    await pump(50);
+    expect(focus(), ['a', 'b', 'a', 'b', 'a']);
+    expect(conn.focusedSession, 'a');
+    conn.unfocusSession('a');
+    await eventually(() => focus().length == 6);
+    expect(focus().last, isNull);
   });
 
   test('reports_the_session_shown_in_the_foreground_and_none_in_the_background', () async {

@@ -4,7 +4,7 @@
 const claudePluginFiles = <String, String>{
   '.claude-plugin/plugin.json': r'''{
   "name": "perch",
-  "version": "1.1.0",
+  "version": "1.2.0",
   "description": "Perch: control your Claude Code sessions from your phone. /perch opens this machine's task board; Perch's hooks tell the Perch host about each session event.",
   "author": { "name": "Perch" },
   "repository": "https://github.com/BugCrush/perch-app",
@@ -358,7 +358,26 @@ async function act($: Engine, work: () => Promise<void>) {
   } finally {
     busy = false
     redraw($)
+    // Pair was pressed while this ran: ask for the code now.
+    if (pairPending) {
+      pairPending = false
+      if (view.kind === 'pair' && pairing === null) void fetchPairing($)
+    }
   }
+}
+
+/** Pair was pressed while another action ran (act runs one at a time). */
+let pairPending = false
+
+/** Asks the host for the pairing code; waits for an action that is running. */
+async function fetchPairing($: Engine) {
+  if (busy) {
+    pairPending = true
+    return
+  }
+  await act($, async () => {
+    pairing = (await api($, 'pairing')) as unknown as { link: string; qr: string }
+  })
 }
 
 /**
@@ -435,6 +454,7 @@ export const register: Register = on => {
     draft = emptyDraft()
     board = null
     pairing = null
+    pairPending = false
     try {
       await reload($)
     } catch (e) {
@@ -477,7 +497,7 @@ export const register: Register = on => {
           {header}
           <Text> </Text>
           {pairing === null ? (
-            <Text dimColor>{busy ? 'Asking the host for the pairing code…' : 'No pairing code.'}</Text>
+            <Text dimColor>{busy || pairPending ? 'Asking the host for the pairing code…' : 'No pairing code.'}</Text>
           ) : (
             <Box flexDirection="column">
               <Text>Scan this code with your phone's camera (or in the Perch app: Add machine):</Text>
@@ -491,10 +511,16 @@ export const register: Register = on => {
             </Box>
           )}
           <Text> </Text>
+          {pairing === null && !busy && !pairPending && (
+            <Button key="pair-again" onPress={() => void fetchPairing($)}>
+              Ask again
+            </Button>
+          )}
           <Button
             key="back"
             onPress={() => {
               pairing = null
+              pairPending = false
               show($, { kind: 'home' })
             }}
           >
@@ -508,9 +534,7 @@ export const register: Register = on => {
         key="pair"
         onPress={() => {
           show($, { kind: 'pair' })
-          void act($, async () => {
-            pairing = (await api($, 'pairing')) as unknown as { link: string; qr: string }
-          })
+          void fetchPairing($)
         }}
       >
         {status !== null && !status.paired ? 'Pair your phone' : 'Pair another phone'}
@@ -592,7 +616,16 @@ export const register: Register = on => {
           {machineNotes}
           {needsInvite(status) && inviteButton}
           {status !== null && pairButton}
-          <Button key="retry" onPress={() => act($, () => reload($))}>
+          <Button
+            key="retry"
+            onPress={() =>
+              act($, async () => {
+                await reload($)
+                // The board is back: the ring moves off this button, which goes.
+                show($, view)
+              })
+            }
+          >
             Try again
           </Button>
           <Button key="close" onPress={close}>
@@ -602,11 +635,18 @@ export const register: Register = on => {
       )
     }
 
+    const asked = view
     if (view.kind === 'project' || view.kind === 'add' || view.kind === 'task' || view.kind === 'move') {
       if (!projectOf(view.project)) view = { kind: 'home' }
     }
     if ((view.kind === 'task' || view.kind === 'move') && !taskOf(view.task)) {
       view = { kind: 'project', project: view.project }
+    }
+    // The project or task went away: the ring moves to the view shown instead (after this
+    // render, which draws it).
+    if (view !== asked) {
+      const v = view
+      void Promise.resolve().then(() => show($, v))
     }
 
     if (view.kind === 'home') {
@@ -724,6 +764,8 @@ export const register: Register = on => {
           await api($, 'finish', { taskId: tid, column })
           await reload($)
           note = label
+          // Its Review / Done buttons go: the ring moves to the view's first button.
+          show($, view)
         })
       return (
         <Box flexDirection="column">
@@ -776,10 +818,28 @@ export const register: Register = on => {
               variant="primary"
               onPress={() =>
                 act($, async () => {
+                  const from = t.column
                   const res = await api($, 'start', { taskId: tid })
                   const prompt = String(res.prompt ?? '')
                   await $.ui.close({ id: PANE })
-                  await $.prompt.submit({ text: prompt, asUser: true })
+                  try {
+                    await $.prompt.submit({ text: prompt, asUser: true })
+                  } catch (e) {
+                    // The pane is closed: say it in a toast, and put the task back where it
+                    // was (no turn started, so it must not wait In progress).
+                    let back = ''
+                    try {
+                      await api($, 'move', { taskId: tid, column: from })
+                      back = ' The task is back where it was.'
+                    } catch {
+                      back = ' The task stays In progress: move it back in /perch or on the board.'
+                    }
+                    $.ui.toast(
+                      `Perch: could not send "${t.title}" to this session (${e instanceof Error ? e.message : String(e)}).${back}`,
+                      { timeoutMs: 12000 },
+                    )
+                    return
+                  }
                   $.ui.toast(`Perch: started "${t.title}" in this session`)
                 })
               }
@@ -897,6 +957,19 @@ d="${d:-$HOME/.perch}"
 [ -f "$d/releases/$v/installed" ] && exit 0
 # A developer's machine: autostart runs a host built from the repo; leave it alone.
 if [ -f "$d/autostart.json" ] && ! grep -q '"release"' "$d/autostart.json"; then exit 0; fi
+# Whether version $1 is older than $2 (numbers between the dots; any suffix ignored).
+older() {
+  awk -v a="$1" -v b="$2" 'BEGIN {
+    n = split(a, x, "."); m = split(b, y, "."); if (m > n) n = m
+    for (i = 1; i <= n; i++) { p = x[i] + 0; q = y[i] + 0; if (p < q) exit 0; if (p > q) exit 1 }
+    exit 1 }'
+}
+# Never back: a session whose plugin has not updated yet does not install its older
+# release over the newer one autostart runs.
+if [ -f "$d/autostart.json" ]; then
+  cur=$(sed -n 's/.*"release" *: *"\([^"]*\)".*/\1/p' "$d/autostart.json" | head -n 1)
+  if [ -n "$cur" ] && older "$v" "$cur"; then exit 0; fi
+fi
 case "$OS" in
   Windows_NT) target=windows-x64; pack=zip; exe=perch_host.exe ;;
   *)
@@ -907,13 +980,20 @@ case "$OS" in
 esac
 mkdir -p "$d/releases" || exit 0
 lock="$d/releases/.lock"
-# One setup at a time; a lock older than 30 minutes was left by a setup that died.
+# One setup at a time. The lock holds the setup's process id: a lock whose process is gone
+# was left by a setup that was killed; one without an id (just taken) counts for 30 minutes.
 if ! mkdir "$lock" 2>/dev/null; then
-  [ -n "$(find "$lock" -maxdepth 0 -mmin +30 2>/dev/null)" ] || exit 0
+  pid=$(cat "$lock/pid" 2>/dev/null)
+  if [ -n "$pid" ]; then
+    kill -0 "$pid" 2>/dev/null && exit 0
+  else
+    [ -n "$(find "$lock" -maxdepth 0 -mmin +30 2>/dev/null)" ] || exit 0
+  fi
   rm -rf "$lock"
   mkdir "$lock" 2>/dev/null || exit 0
 fi
 trap 'rm -rf "$lock"' EXIT
+echo $$ >"$lock/pid"
 {
   # The repository from plugin.json ("https://github.com/<owner>/<repo>"), so a fork changes it in one place.
   from=$(sed -n 's#.*"repository" *: *"https://github.com/\([^"]*\)".*#\1#p' "$here/../.claude-plugin/plugin.json" | head -n 1)
@@ -925,8 +1005,11 @@ trap 'rm -rf "$lock"' EXIT
   tmp="$d/releases/.download-$v"
   rm -rf "$tmp"
   mkdir -p "$tmp"
-  if curl -fsSL --retry 2 -o "$tmp/$asset" "$base/v$v/$asset" &&
-    curl -fsSL --retry 2 -o "$tmp/SHA256SUMS.txt" "$base/v$v/SHA256SUMS.txt"; then
+  # curl and tar run inside the folders with plain names: Git Bash's curl and Windows'
+  # tar.exe open a path named on their command line in the ANSI code page, so a state folder
+  # under an account name in Cyrillic or Chinese letters failed; a working folder carries over.
+  if (cd "$tmp" && curl -fsSL --retry 2 -o "$asset" "$base/v$v/$asset" &&
+    curl -fsSL --retry 2 -o SHA256SUMS.txt "$base/v$v/SHA256SUMS.txt"); then
     :
   elif command -v gh >/dev/null 2>&1 &&
     gh release download "v$v" --repo "$repo" -p "$asset" -p SHA256SUMS.txt -D "$tmp" --clobber; then
@@ -951,12 +1034,34 @@ trap 'rm -rf "$lock"' EXIT
   mkdir -p "$out.new"
   if [ "$pack" = zip ]; then
     # Windows' own tar (bsdtar) unpacks zip files; Git Bash's does not.
-    "${SYSTEMROOT:-C:/Windows}/System32/tar.exe" -xf "$tmp/$asset" -C "$out.new"
+    (cd "$out.new" && "${SYSTEMROOT:-C:/Windows}/System32/tar.exe" -xf "../.download-$v/$asset")
   else
-    tar -xzf "$tmp/$asset" -C "$out.new"
-  fi || { echo "Could not unpack $asset."; exit 1; }
-  rm -rf "$out" && mv "$out.new" "$out" && rm -rf "$tmp"
-  echo "Unpacked into $out (SHA-256 $got)."
+    (cd "$out.new" && tar -xzf "../.download-$v/$asset")
+  fi || { echo "Could not unpack $asset."; rm -rf "$out.new"; exit 1; }
+  # Swap the folders. One whose host runs cannot be moved on Windows: it then stays as it
+  # is (the same version, checked when it was installed) and setup runs from it; it is
+  # never half deleted.
+  if [ -d "$out" ]; then
+    rm -rf "$out.old"
+    if ! mv "$out" "$out.old" 2>/dev/null; then
+      rm -rf "$out.new" "$tmp"
+      if [ ! -f "$out/$exe" ]; then
+        echo "Could not replace $out (in use?) and it holds no host: nothing installed."
+        exit 1
+      fi
+      echo "Perch $v runs from $out (in use): keeping that copy."
+    fi
+  fi
+  if [ -d "$out.new" ]; then
+    if ! mv "$out.new" "$out"; then
+      [ -d "$out.old" ] && mv "$out.old" "$out"
+      rm -rf "$out.new"
+      echo "Could not move the new build into $out: nothing installed."
+      exit 1
+    fi
+    rm -rf "$out.old" "$tmp"
+    echo "Unpacked into $out (SHA-256 $got)."
+  fi
   if [ -n "$PERCH_SETUP_DRY" ]; then
     echo "Dry run: would run $out/$exe setup"
   else

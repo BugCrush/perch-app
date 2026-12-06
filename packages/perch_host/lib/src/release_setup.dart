@@ -7,9 +7,13 @@
 //     LaunchAgent run it at every log on;
 //   - starts it now when no host listens on the port, or asks the running host to restart
 //     into it once it is idle (no card open, nothing being typed; `switch-when-idle`), or,
-//     for a host too old to be asked, leaves the switch to the next log on;
-//   - keeps this release and the one before it (rollback), deletes older ones;
+//     for a host too old to be asked (on Windows: one that does not say `switches`), leaves
+//     the switch to the next log on; a host of another version still running when
+//     autostart already names this build (an earlier run cut short) is asked too;
+//   - keeps this release, the one before it (rollback) and any a host may still run from
+//     (named by a launcher not yet deleted), deletes older ones;
 //   - marks the release installed, so the plugin does not download it again.
+import 'dart:convert';
 import 'dart:io';
 
 import 'autostart.dart';
@@ -56,12 +60,23 @@ class ReleaseSetup {
   /// Asks the host on the port (`/control?action=…`); null when it did not answer OK.
   final Future<String?> Function(int port, String action) control;
 
+  /// What the host on the port says about itself (`/local/perch/status`: `version`,
+  /// `switches`); null when it does not answer.
+  final Future<Map<String, Object?>?> Function(int port) status;
+
+  /// macOS, right before the host on the port is asked to switch: records its pid and
+  /// terminal, so the new host can close the window an older host leaves behind
+  /// (old_host_window.dart). Null: nothing is recorded.
+  final Future<void> Function(int port)? beforeSwitch;
+
   ReleaseSetup({
     required this.autostart,
     required this.exe,
     required this.version,
     required this.listening,
     required this.control,
+    required this.status,
+    this.beforeSwitch,
     this.defaultPort = 8787,
     Map<String, String>? environment,
   }) : environment = environment ?? Platform.environment;
@@ -125,7 +140,9 @@ class ReleaseSetup {
         return SetupResult(SetupOutcome.failed, ['Could not turn on autostart for Perch $version: ${e.message}']);
       }
     }
-    _prune({version, ?old?.setup.release});
+    // Also the release a host may still run from: a launcher kept for it names its build
+    // (two releases installed before the host switched).
+    _prune({version, ?old?.setup.release, for (final h in autostart.launcherHosts()) ?_releaseOf(h)});
     _markInstalled('release');
     final running = await listening(port);
     if (!running) {
@@ -137,8 +154,22 @@ class ReleaseSetup {
         'Open /perch in Claude Code to pair your phone.',
       ]);
     }
-    if (same) return SetupResult(SetupOutcome.current, ['Perch host $version is installed and running.']);
-    final told = await control(port, 'switch-when-idle');
+    final st = await status(port);
+    final runningVersion = st?['version'];
+    // Autostart named this build already: done when it is the one running (a run cut short
+    // after `enable` left an older host running and no switch asked for).
+    if (same && (st == null || runningVersion == version)) {
+      return SetupResult(SetupOutcome.current, ['Perch host $version is installed and running.']);
+    }
+    // On Windows only a host that says it switches by itself is asked: an older one started
+    // the task while its launcher still ran (ignored) and then quit, leaving no host.
+    final ask = autostart.platform == AutostartPlatform.macos || st?['switches'] == true;
+    if (ask && autostart.platform == AutostartPlatform.macos) {
+      try {
+        await beforeSwitch?.call(port);
+      } catch (_) {}
+    }
+    final told = ask ? await control(port, 'switch-when-idle') : null;
     if (told != null) {
       return SetupResult(SetupOutcome.switching, [
         'Perch host $version installed. The host running now restarts into it as soon as it is idle '
@@ -146,8 +177,37 @@ class ReleaseSetup {
       ]);
     }
     return SetupResult(SetupOutcome.atNextLogin, [
-      'Perch host $version installed. The host running on port $port changes to it at the next log on '
-          '(or quit it with Q and it starts again from the new build).',
+      'Perch host $version installed. The host running on port $port'
+          '${runningVersion is String ? ' (Perch $runningVersion)' : ''} changes to it at the next log on.',
     ]);
+  }
+
+  /// The release folder name of [exe] when it is a release build in this state folder.
+  String? _releaseOf(String exe) {
+    if (!isReleaseBuild(exe, autostart.stateDir)) return null;
+    final rest = exe.replaceAll(r'\', '/').substring('${autostart.stateDir.replaceAll(r'\', '/')}/releases/'.length);
+    final name = rest.split('/').first;
+    return name.isEmpty ? null : name;
+  }
+}
+
+/// `/local/perch/status` of the host on [port] (on this machine), or null.
+Future<Map<String, Object?>?> runningHostStatus(int port) async {
+  final client = HttpClient()..connectionTimeout = const Duration(seconds: 3);
+  try {
+    final req = await client.getUrl(Uri.parse('http://127.0.0.1:$port/local/perch/status'));
+    req.headers.set('x-perch-menu', '1');
+    final res = await req.close().timeout(const Duration(seconds: 10));
+    if (res.statusCode != 200) {
+      await res.drain<void>();
+      return null;
+    }
+    final body = await utf8.decodeStream(res).timeout(const Duration(seconds: 10));
+    final j = jsonDecode(body);
+    return j is Map ? j.cast<String, Object?>() : null;
+  } catch (_) {
+    return null;
+  } finally {
+    client.close(force: true);
   }
 }

@@ -110,7 +110,25 @@ class AttachmentStore {
   final GitRunner _run;
   final _open = <String, _Open>{};
 
-  AttachmentStore({DateTime Function()? clock, GitRunner? run})
+  /// Upload ids whose [begin] is still running (not yet in [_open]): a second begin with the
+  /// same id is refused instead of sharing the partial file.
+  final _starting = <String>{};
+
+  /// How long git may take to name the repository's exclude file.
+  final Duration gitTimeout;
+
+  /// Where the store says what it skipped (the host's console).
+  final void Function(String line)? log;
+
+  /// Tests only: called with the final path after its name was checked, before it is taken.
+  final void Function(String path)? beforeFinalName;
+
+  AttachmentStore(
+      {DateTime Function()? clock,
+      GitRunner? run,
+      this.gitTimeout = const Duration(seconds: 5),
+      this.log,
+      this.beforeFinalName})
       : _clock = clock ?? DateTime.now,
         _run = run ?? _processRun;
 
@@ -120,9 +138,22 @@ class AttachmentStore {
   Future<Upload> begin(
       {required String uploadId, required String folder, required String name, required int size}) async {
     if (size > maxAttachmentBytes) throw const AttachmentRefused(AttachmentReasons.tooBig);
-    if (size <= 0 || !_uploadIdPattern.hasMatch(uploadId) || _open.containsKey(uploadId)) {
+    if (size <= 0 ||
+        !_uploadIdPattern.hasMatch(uploadId) ||
+        _open.containsKey(uploadId) ||
+        _starting.contains(uploadId)) {
       throw const AttachmentRefused(AttachmentReasons.wentWrong);
     }
+    _starting.add(uploadId); // before the first await
+    try {
+      return await _begin(uploadId: uploadId, folder: folder, name: name, size: size);
+    } finally {
+      _starting.remove(uploadId);
+    }
+  }
+
+  Future<Upload> _begin(
+      {required String uploadId, required String folder, required String name, required int size}) async {
     if (!Directory(folder).existsSync()) throw const AttachmentRefused(AttachmentReasons.sessionEnded);
     final dir = '$folder$_sep$attachmentFolder';
     final kind = FileSystemEntity.typeSync(dir, followLinks: false);
@@ -172,14 +203,31 @@ class AttachmentStore {
           throw const AttachmentRefused(AttachmentReasons.wentWrong);
         }
         _open.remove(uploadId);
+        // The name is taken by creating it exclusively (fails when anything has it, also a file
+        // made after the check), then the partial file moves onto that empty placeholder: a
+        // file someone else made is never overwritten.
         var name = u.finalName;
-        if (FileSystemEntity.typeSync('${u.dir}$_sep$name', followLinks: false) != FileSystemEntityType.notFound) {
-          name = _freeName(u.dir, name);
+        for (var tries = 0;; tries++) {
+          if (FileSystemEntity.typeSync('${u.dir}$_sep$name', followLinks: false) != FileSystemEntityType.notFound) {
+            name = _freeName(u.dir, u.finalName);
+          }
+          beforeFinalName?.call('${u.dir}$_sep$name');
+          try {
+            File('${u.dir}$_sep$name').createSync(exclusive: true);
+            break;
+          } on FileSystemException catch (e) {
+            final taken =
+                FileSystemEntity.typeSync('${u.dir}$_sep$name', followLinks: false) != FileSystemEntityType.notFound;
+            if (taken && tries < 20) continue;
+            _deleteQuietly(u.partial);
+            throw AttachmentRefused(_reasonFor(e));
+          }
         }
         try {
           await u.partial.rename('${u.dir}$_sep$name');
         } on FileSystemException catch (e) {
           _deleteQuietly(u.partial);
+          _deleteQuietly(File('${u.dir}$_sep$name'));
           throw AttachmentRefused(_reasonFor(e));
         }
         return '$attachmentFolder/$name';
@@ -197,6 +245,18 @@ class AttachmentStore {
 
   /// Whether [uploadId] is open.
   bool isOpen(String uploadId) => _open.containsKey(uploadId);
+
+  /// Drops every unfinished upload and its partial file (the host is quitting).
+  Future<void> cancelAll() => Future.wait([for (final id in _open.keys.toList()) cancel(id)]);
+
+  /// [sweep] for each of [folders] (the session folders the host knows, at its start: partial
+  /// files of a host that stopped or crashed mid-upload go without waiting for an upload there).
+  Future<void> sweepFolders(Iterable<String> folders, {Duration olderThan = const Duration(hours: 1)}) async {
+    for (final f in {...folders}) {
+      if (f.isEmpty) continue;
+      await sweep(f, olderThan: olderThan);
+    }
+  }
 
   /// Deletes partial files in [folder]`/perch-attachments/` older than [olderThan] (left by a
   /// host that stopped mid-upload); finished attachments are never touched.
@@ -278,8 +338,16 @@ class AttachmentStore {
   /// local exclude (`info/exclude`, never committed) once, when [folder] is in a git work tree.
   Future<void> _exclude(String folder) async {
     try {
-      final r = await _run('git', ['rev-parse', '--is-inside-work-tree', '--show-prefix', '--git-path', 'info/exclude'],
-          workingDirectory: folder);
+      final ProcessResult r;
+      try {
+        r = await _run('git', ['rev-parse', '--is-inside-work-tree', '--show-prefix', '--git-path', 'info/exclude'],
+                workingDirectory: folder)
+            .timeout(gitTimeout);
+      } on TimeoutException {
+        log?.call('git did not answer within ${gitTimeout.inSeconds} s in $folder: perch-attachments/ was not added '
+            'to its exclude (git may list the file).');
+        return;
+      }
       if (r.exitCode != 0) return;
       final lines = (r.stdout as String).replaceAll('\r', '').split('\n');
       if (lines.length < 3 || lines[0].trim() != 'true') return;

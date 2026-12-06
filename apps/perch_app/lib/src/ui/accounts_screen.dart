@@ -432,6 +432,18 @@ class _AddAccountSheetState extends ConsumerState<AddAccountSheet> {
   bool _busy = false;
   StreamSubscription<AccountSignInUpdate>? _steps;
   StreamSubscription<ErrorMessage>? _errors;
+  StreamSubscription<Welcome>? _welcomes;
+
+  /// A start was sent (the machine may be running setup-token for it).
+  bool _started = false;
+
+  /// After a reconnect: whether the machine has said anything about this sign-in since (a
+  /// current host repeats its step; one that restarted has forgotten it).
+  bool _heardSinceWelcome = true;
+  Timer? _forgotten;
+
+  /// How long after a reconnect the machine has to repeat an open sign-in's step.
+  static const forgottenAfter = Duration(seconds: 10);
 
   List<HostConnection> get _candidates {
     final registry = ref.read(connectionsProvider);
@@ -451,8 +463,10 @@ class _AddAccountSheetState extends ConsumerState<AddAccountSheet> {
   void _use(HostConnection c) {
     _steps?.cancel();
     _errors?.cancel();
+    _welcomes?.cancel();
     _machine = c;
     _steps = c.signIns.where((u) => u.flowId == _flowId).listen(_onStep);
+    _welcomes = c.welcomes.listen((_) => _reconnected());
     _errors = c.errors.listen((e) {
       if (!mounted || !_busy) return;
       setState(() {
@@ -462,8 +476,33 @@ class _AddAccountSheetState extends ConsumerState<AddAccountSheet> {
     });
   }
 
+  bool get _open {
+    final s = _step?.state;
+    return s == null
+        ? _started
+        : s == AccountSignInStates.url || s == AccountSignInStates.checking || s == AccountSignInStates.atMachine;
+  }
+
+  /// The connection started again: a machine that restarted no longer has this sign-in, so
+  /// the sheet must not wait for it forever.
+  void _reconnected() {
+    if (!mounted || !_open) return;
+    _heardSinceWelcome = false;
+    _forgotten?.cancel();
+    _forgotten = Timer(forgottenAfter, () {
+      if (!mounted || _heardSinceWelcome || !_open) return;
+      const message = 'The machine no longer knows this sign-in (Perch may have restarted there). Start again.';
+      setState(() {
+        _busy = false;
+        _step = AccountSignInUpdate(flowId: _flowId, state: AccountSignInStates.failed, message: message);
+        _error = message;
+      });
+    });
+  }
+
   Future<void> _onStep(AccountSignInUpdate u) async {
     if (!mounted) return;
+    _heardSinceWelcome = true;
     // (the connection registry keeps the account and gives it to every machine)
     if (u.state == AccountSignInStates.done && u.account != null) {
       say(context, '${u.account!.label} added: every paired machine can use it');
@@ -478,14 +517,17 @@ class _AddAccountSheetState extends ConsumerState<AddAccountSheet> {
 
   @override
   void dispose() {
-    // Closing the sheet abandons a phone sign-in; a sign-in at the machine goes on (the
-    // owner may be at it), and its account still reaches the phone.
+    // Closing the sheet abandons a phone sign-in, also one whose link has not come yet; a
+    // sign-in at the machine goes on (the owner may be at it), and its account still
+    // reaches this phone.
     final s = _step?.state;
-    if (s == AccountSignInStates.url || s == AccountSignInStates.checking) {
+    if ((s == null && _started) || s == AccountSignInStates.url || s == AccountSignInStates.checking) {
       _machine?.accountSignIn(AccountSignIn(flowId: _flowId, action: AccountSignInActions.cancel));
     }
+    _forgotten?.cancel();
     _steps?.cancel();
     _errors?.cancel();
+    _welcomes?.cancel();
     _label.dispose();
     _email.dispose();
     _plan.dispose();
@@ -507,6 +549,7 @@ class _AddAccountSheetState extends ConsumerState<AddAccountSheet> {
     setState(() {
       _busy = true;
       _error = null;
+      _started = true;
     });
     c.accountSignIn(AccountSignIn(
       flowId: _flowId,

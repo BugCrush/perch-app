@@ -118,10 +118,13 @@ void main() {
     String index() => '${tmp.path}${sep}index';
 
     test('a search builds it; later only what was appended is read', () {
-      final f = transcript('app', a, [user('first apple message')], modified: DateTime(2026, 11, 1));
+      // (The first line is longer than the 1 KB whose hash tells a replaced file.)
+      final f = transcript('app', a, [user('opening ${'words ' * 200}'), user('first apple message')],
+          modified: DateTime(2026, 11, 1));
       expect(searchTranscripts(configDir: tmp.path, indexDir: index(), query: 'apple').hits, hasLength(1));
       expect(File('${index()}$sep$a.json').existsSync(), isTrue);
-      // Garble what was already read (same length): the index still has it, so it is not read again.
+      // Garble what was already read after the file's first bytes (same length): the index
+      // still has it, so it is not read again.
       final before = f.readAsStringSync();
       final garbled = before.replaceAll('apple', 'xxxxx');
       f.writeAsStringSync('$garbled${user('second apple message')}\n');
@@ -139,12 +142,74 @@ void main() {
       expect(searchTranscripts(configDir: tmp.path, indexDir: index(), query: 'new').hits.single.snippet, 'new');
     });
 
+    test('each save writes its own temporary file (a stray or busy `<id>.json.tmp` does not stop it)', () {
+      transcript('app', a, [user('temp file words')]);
+      // Another writer's temporary file under the old fixed name (here: something that cannot
+      // be written over at all).
+      Directory('${index()}$sep$a.json.tmp').createSync(recursive: true);
+      searchTranscripts(configDir: tmp.path, indexDir: index(), query: 'temp');
+      expect(File('${index()}$sep$a.json').existsSync(), isTrue);
+      expect(
+          Directory(index()).listSync().where((e) => e is File && e.path.endsWith('.tmp')), isEmpty);
+    });
+
+    test('a search that must not write leaves the index as it is', () {
+      transcript('app', a, [user('read only words')]);
+      final r = searchTranscripts(configDir: tmp.path, indexDir: index(), query: 'read only', save: false);
+      expect(r.hits.single.snippet, 'read only words');
+      expect(Directory(index()).existsSync() && Directory(index()).listSync().isNotEmpty, isFalse);
+    });
+
+    test('a transcript replaced by a longer one is read again from the start', () {
+      final f = transcript('app', a, [user('first version words')], modified: DateTime(2026, 11, 1));
+      searchTranscripts(configDir: tmp.path, indexDir: index(), query: 'words');
+      f.writeAsStringSync('${user('second edition text')}\n${user('more second edition text')}\n');
+      f.setLastModifiedSync(DateTime(2026, 11, 2));
+      expect(searchTranscripts(configDir: tmp.path, indexDir: index(), query: 'first version').hits, isEmpty);
+      expect(searchTranscripts(configDir: tmp.path, indexDir: index(), query: 'second edition').hits, hasLength(2));
+    });
+
+    test('temporary files left behind by an interrupted save are removed; a fresh one is left alone', () {
+      transcript('app', a, [user('tidy words')]);
+      Directory(index()).createSync(recursive: true);
+      final old = DateTime.now().subtract(const Duration(hours: 1));
+      final stale = [File('${index()}$sep$a.json.tmp'), File('${index()}$sep$b.json.1-ab.tmp')];
+      for (final f in stale) {
+        f
+          ..writeAsStringSync('{')
+          ..setLastModifiedSync(old);
+      }
+      final fresh = File('${index()}$sep$b.json.2-cd.tmp')..writeAsStringSync('{');
+      updateSearchIndex(configDir: tmp.path, indexDir: index());
+      expect(stale.where((f) => f.existsSync()), isEmpty);
+      expect(fresh.existsSync(), isTrue, reason: 'another writer may be saving it right now');
+      fresh.setLastModifiedSync(old);
+      searchTranscripts(configDir: tmp.path, indexDir: index(), query: 'tidy');
+      expect(fresh.existsSync(), isFalse);
+    });
+
     test('an entry whose conversation is gone is removed', () {
       final f = transcript('app', a, [user('gone soon')]);
       searchTranscripts(configDir: tmp.path, indexDir: index(), query: 'gone');
       f.deleteSync();
       searchTranscripts(configDir: tmp.path, indexDir: index(), query: 'gone');
       expect(File('${index()}$sep$a.json').existsSync(), isFalse);
+    });
+
+    test('an unreadable project folder neither stops the listing nor empties the index', () {
+      if (Platform.isWindows) return; // no chmod
+      final bad = transcript('a-locked', a, [user('locked words')]);
+      for (final p in ['m-one', 'z-two']) {
+        transcript(p, p == 'm-one' ? b : '55555555-5555-4555-8555-555555555555', [user('open words $p')]);
+      }
+      searchTranscripts(configDir: tmp.path, indexDir: index(), query: 'words');
+      expect(File('${index()}$sep$a.json').existsSync(), isTrue);
+      Process.runSync('chmod', ['000', bad.parent.path]);
+      addTearDown(() => Process.runSync('chmod', ['755', bad.parent.path]));
+      final r = searchTranscripts(configDir: tmp.path, indexDir: index(), query: 'open words');
+      expect(r.hits, hasLength(2), reason: 'the other folders are still listed');
+      updateSearchIndex(configDir: tmp.path, indexDir: index());
+      expect(File('${index()}$sep$a.json').existsSync(), isTrue, reason: 'not pruned while a folder cannot be read');
     });
 
     test('very long lines (tool output, pictures) are skipped', () {

@@ -15,7 +15,14 @@
 // What `enable` created is listed in `autostart.json` in the state folder; `disable`
 // removes exactly that. A launcher's file name carries a hash of its content: a shell
 // reads a running script from disk as it goes, so a launcher that is running is never
-// rewritten in place (enabling again writes a new file and deletes the old one).
+// rewritten in place (enabling again writes a new file; the old one stays until a host
+// started by the new one deletes it, since it may be running the host until then).
+//
+// Switching builds (`perch_host setup` installed a newer release while a host runs): the
+// running host exits with [autostartSwitchExitCode]; its launcher then runs the current
+// launcher (named in `autostart/current-launcher.txt`) in the same window, with
+// PERCH_FALLBACK_LAUNCHER set to itself. If the new build cannot run (missing, or it fails
+// [autostartMaxRestarts] + 1 times in a row), the new launcher goes back to that one.
 import 'dart:convert';
 import 'dart:io';
 import 'dart:typed_data';
@@ -34,6 +41,26 @@ const autostartBackoffSeconds = 10;
 const autostartHealthySeconds = 600;
 
 const defaultAutostartTitle = 'Perch host';
+
+/// The exit code with which a host asks the launcher it runs under to switch to the build
+/// autostart names now: the launcher runs the current launcher (named in
+/// [autostartPointerName]) in the same window, instead of stopping (exit code 0) or
+/// restarting the old build (any other code).
+const autostartSwitchExitCode = 75;
+
+/// The file in the autostart folder that names the current launcher (written by `enable`).
+const autostartPointerName = 'current-launcher.txt';
+
+/// Set by a launcher for the host it runs: the launcher's own path. A host without it was
+/// not started by a launcher that can switch builds.
+const launcherVariable = 'PERCH_LAUNCHER';
+
+/// Set by a launcher that switched to a newer build: the launcher it came from, which the
+/// new one goes back to when its build cannot run.
+const fallbackLauncherVariable = 'PERCH_FALLBACK_LAUNCHER';
+
+/// Set when a launcher went back to the build before: that host does not switch again.
+const fellBackVariable = 'PERCH_FELL_BACK';
 
 /// The environment variables `enable` copies into the launcher when they are set (a test
 /// host's state folder and stand-ins; the login environment has none of them).
@@ -109,6 +136,9 @@ class AutostartSetup {
   String join(String a, String b) => a.endsWith(sep) ? '$a$b' : '$a$sep$b';
 
   String get hostDir => join(join(repo, 'packages'), 'perch_host');
+
+  /// The file naming the current launcher (see [autostartPointerName]).
+  String get pointerPath => join(join(stateDir, 'autostart'), autostartPointerName);
 
   String get taskName => title;
 
@@ -218,6 +248,7 @@ String windowsLauncherScript(AutostartSetup s) {
   // A compiled host runs from the state folder: whatever the repo's working tree holds
   // (another branch, code that does not compile) cannot stop it.
   final hostDir = _batchValue(exe == null ? s.hostDir : s.stateDir);
+  final pointer = _batchValue(s.pointerPath);
   final lines = [
     '@echo off',
     if (!s.isAscii) 'chcp 65001 >nul',
@@ -231,6 +262,8 @@ String windowsLauncherScript(AutostartSetup s) {
     'rem Claude Code session markers: a host that inherits them starts sessions that save no transcript.',
     for (final m in ClaudeLauncher.inheritedSessionMarkers) 'set "$m="',
     for (final e in s.launcherEnv.entries) 'set "${e.key}=${_batchValue(e.value)}"',
+    'rem The host knows it runs under a launcher that can switch builds (exit code $autostartSwitchExitCode).',
+    'set "$launcherVariable=%~f0"',
     'cd /d "$hostDir" 2>nul',
     'if errorlevel 1 goto nofolder',
     if (exe != null) 'if not exist "${_batchValue(exe)}" goto noexe',
@@ -249,6 +282,7 @@ String windowsLauncherScript(AutostartSetup s) {
     'set PERCH_CODE=%ERRORLEVEL%',
     'rem Exit code 0: the owner quit with Q (or Ctrl+C).',
     'if "%PERCH_CODE%"=="0" goto done',
+    'if "%PERCH_CODE%"=="$autostartSwitchExitCode" goto switch',
     'set "PERCH_NOW="',
     "for /f %%s in ('$now') do set \"PERCH_NOW=%%s\"",
     'if not defined PERCH_NOW set PERCH_NOW=0',
@@ -262,22 +296,42 @@ String windowsLauncherScript(AutostartSetup s) {
     // The system's timeout (Git Bash's GNU timeout may come first on PATH).
     '"%SystemRoot%\\System32\\timeout.exe" /t $autostartBackoffSeconds /nobreak >nul',
     'goto run',
+    ':switch',
+    'rem The host asked to switch to the build autostart names now: run that launcher in this window',
+    'rem (without call: this file is not read again, so a later enable may delete it).',
+    'set "PERCH_NEXT="',
+    'if exist "$pointer" set /p PERCH_NEXT=<"$pointer"',
+    'if not defined PERCH_NEXT goto run',
+    'if /i "%PERCH_NEXT%"=="%~f0" goto run',
+    'if not exist "%PERCH_NEXT%" goto run',
+    'echo Perch host: switching to the new build.',
+    'endlocal & set "$fallbackLauncherVariable=%~f0" & set "$fellBackVariable=" & "%PERCH_NEXT%"',
     ':running',
     'exit /b 0',
     ':giveup',
     'echo.',
     'echo Perch host stopped with an error ${autostartMaxRestarts + 1} times in a row, so it is not started again. '
         'Start it by hand or log in again.',
-    'pause',
-    'exit /b %PERCH_CODE%',
+    'set PERCH_EXIT=%PERCH_CODE%',
+    'goto fallback',
     ':nofolder',
     'echo Perch host: cannot find the folder "$hostDir". Run perch_host autostart enable again from the repo.',
-    'pause',
-    'exit /b 1',
+    'set PERCH_EXIT=1',
+    'goto fallback',
     ':noexe',
     'echo Perch host: cannot find the compiled host "${_batchValue(exe ?? '')}". Run perch_host autostart update from the repo.',
+    'set PERCH_EXIT=1',
+    'goto fallback',
+    ':fallback',
+    'rem This window switched here from another build: go back to that one rather than leave no host.',
+    'if not defined $fallbackLauncherVariable goto stop',
+    'if /i "%$fallbackLauncherVariable%"=="%~f0" goto stop',
+    'if not exist "%$fallbackLauncherVariable%" goto stop',
+    'echo Going back to the build this window ran before.',
+    'endlocal & set "$fellBackVariable=1" & set "$fallbackLauncherVariable=" & "%$fallbackLauncherVariable%"',
+    ':stop',
     'pause',
-    'exit /b 1',
+    'exit /b %PERCH_EXIT%',
     ':done',
     'exit /b 0',
   ];
@@ -357,7 +411,20 @@ String macLauncherScript(AutostartSetup s) => '''
 printf '\\033]0;%s\\007' ${_q(s.title)}
 # Claude Code session markers: a host that inherits them starts sessions that save no transcript.
 unset ${ClaudeLauncher.inheritedSessionMarkers.join(' ')}
-${[for (final e in s.launcherEnv.entries) 'export ${e.key}=${_q(e.value)}\n'].join()}${s.exe == null ? "cd ${_q(s.hostDir)} || { echo 'Perch host: cannot find the folder '${_q(s.hostDir)}'. Run perch_host autostart enable again from the repo.'; exit 1; }" : "cd ${_q(s.stateDir)} || exit 1\n[ -x ${_q(s.exe!)} ] || { echo 'Perch host: cannot find the compiled host '${_q(s.exe!)}'. Run perch_host autostart update from the repo.'; exit 1; }"}
+${[for (final e in s.launcherEnv.entries) 'export ${e.key}=${_q(e.value)}\n'].join()}# The host knows it runs under a launcher that can switch builds (exit code $autostartSwitchExitCode).
+export $launcherVariable="\$0"
+# This window switched here from another build: go back to that one rather than leave no host.
+fallback() {
+  prev="\$$fallbackLauncherVariable"
+  if [ -n "\$prev" ] && [ "\$prev" != "\$0" ] && [ -f "\$prev" ]; then
+    echo 'Going back to the build this window ran before.'
+    unset $fallbackLauncherVariable
+    export $fellBackVariable=1
+    exec /bin/sh "\$prev"
+  fi
+  exit "\$1"
+}
+${s.exe == null ? "cd ${_q(s.hostDir)} || { echo 'Perch host: cannot find the folder '${_q(s.hostDir)}'. Run perch_host autostart enable again from the repo.'; fallback 1; }" : "cd ${_q(s.stateDir)} || fallback 1\n[ -x ${_q(s.exe!)} ] || { echo 'Perch host: cannot find the compiled host '${_q(s.exe!)}'. Run perch_host autostart update from the repo.'; fallback 1; }"}
 tries=0
 while :; do
   # A host already listens on the port: leave it be.
@@ -370,11 +437,22 @@ while :; do
   code=\$?
   # Exit code 0: the owner quit with Q (or Ctrl+C).
   [ "\$code" -eq 0 ] && exit 0
+  # The host asked to switch to the build autostart names now: run that launcher in this window.
+  if [ "\$code" -eq $autostartSwitchExitCode ]; then
+    next=\$(cat ${_q(s.pointerPath)} 2>/dev/null)
+    if [ -n "\$next" ] && [ "\$next" != "\$0" ] && [ -f "\$next" ]; then
+      echo 'Perch host: switching to the new build.'
+      export $fallbackLauncherVariable="\$0"
+      unset $fellBackVariable
+      exec /bin/sh "\$next"
+    fi
+    continue
+  fi
   [ \$((\$(date +%s) - started)) -ge $autostartHealthySeconds ] && tries=0
   tries=\$((tries + 1))
   if [ "\$tries" -gt $autostartMaxRestarts ]; then
     echo 'Perch host stopped with an error ${autostartMaxRestarts + 1} times in a row, so it is not started again. Start it by hand or log in again.'
-    exit "\$code"
+    fallback "\$code"
   fi
   echo
   echo "Perch host stopped with exit code \$code. Starting it again in $autostartBackoffSeconds seconds, try \$tries of $autostartMaxRestarts. Close this window to stop it."
@@ -674,7 +752,10 @@ class Autostart {
         _deleteDirIfEmpty();
         throw AutostartError('Task Scheduler refused the task: ${'${r.stderr}'.trim()}${'${r.stdout}'.trim()}');
       }
-      if (old != null && old.launcherPath != launcherPath) _deleteFile(old.launcherPath);
+      // The old launcher stays: it may be running the host now (cmd reads a batch file
+      // from disk as it runs; deleted, it could neither restart that host after an error
+      // nor switch it to this build). The host this launcher starts deletes it.
+      _savePointer(launcherPath);
       _save(AutostartRecord(setup: s, launcherPath: launcherPath));
       return [
         'Autostart is on: at each log on the Perch host starts in a minimized window titled "${s.title}" '
@@ -711,7 +792,8 @@ class Autostart {
     File(loginPath).writeAsStringSync(loginText);
     Directory(launchAgentsDir).createSync(recursive: true);
     File(plistPath).writeAsStringSync(plistText);
-    if (old != null && old.launcherPath != launcherPath) _deleteFile(old.launcherPath);
+    // The old launcher stays until the host this one starts deletes it (as on Windows).
+    _savePointer(launcherPath);
     _save(AutostartRecord(setup: s, launcherPath: launcherPath, loginScriptPath: loginPath, plistPath: plistPath));
     return [
       'Autostart is on: from the next login the Perch host starts in a Terminal window titled "${s.title}" '
@@ -727,6 +809,74 @@ class Autostart {
   void _save(AutostartRecord r) {
     Directory(stateDir).createSync(recursive: true);
     File(autostartRecordPath(stateDir)).writeAsStringSync(const JsonEncoder.withIndent('  ').convert(r.toJson()));
+  }
+
+  String get _pointerPath => '$_dir$_sep$autostartPointerName';
+
+  /// Names [launcherPath] as the current launcher for a launcher that switches builds.
+  /// Written under a temporary name, then renamed, so a launcher never reads half a path.
+  void _savePointer(String launcherPath) {
+    final tmp = '$_pointerPath.new';
+    File(tmp).writeAsStringSync(launcherPath);
+    File(tmp).renameSync(_pointerPath);
+  }
+
+  /// The launcher [enable] last wrote (the one a switching launcher runs), or null.
+  String? currentLauncher() {
+    try {
+      final f = File(_pointerPath);
+      if (!f.existsSync()) return null;
+      final p = f.readAsStringSync().trim();
+      return p.isEmpty ? null : p;
+    } catch (_) {
+      return null;
+    }
+  }
+
+  bool _samePath(String a, String b) =>
+      platform == AutostartPlatform.windows || Platform.isMacOS ? a.toLowerCase() == b.toLowerCase() : a == b;
+
+  /// Launcher files in the autostart folder (current and stale ones).
+  List<File> _launcherFiles() {
+    final d = Directory(_dir);
+    if (!d.existsSync()) return const [];
+    return [
+      for (final e in d.listSync())
+        if (e is File && RegExp(r'^perch-host-[0-9a-f]+\.(cmd|sh)$').hasMatch(e.path.split(RegExp(r'[\\/]')).last)) e
+    ];
+  }
+
+  /// The compiled hosts the launchers in the autostart folder run (stale launchers
+  /// included: one may still be running its host, which must not be deleted).
+  Set<String> launcherHosts() {
+    final out = <String>{};
+    for (final f in _launcherFiles()) {
+      try {
+        for (final line in f.readAsLinesSync()) {
+          final m = RegExp(r'^(?:rem|#) Host: (.+) \(built from .*\)\s*$').firstMatch(line);
+          if (m != null) out.add(m.group(1)!);
+        }
+      } catch (_) {}
+    }
+    return out;
+  }
+
+  /// Called by a host when it starts: when [running] (the launcher that started it) is
+  /// the current one, the launchers left by earlier `enable`s go, except [keep] (the one
+  /// this window switched from, which it goes back to if this build cannot run).
+  /// Returns the deleted paths.
+  List<String> deleteStaleLaunchers({required String? running, String? keep}) {
+    final r = load();
+    if (r == null || running == null || !_samePath(running, r.launcherPath)) return const [];
+    final gone = <String>[];
+    for (final f in _launcherFiles()) {
+      if (_samePath(f.path, r.launcherPath) || (keep != null && _samePath(f.path, keep))) continue;
+      try {
+        f.deleteSync();
+        gone.add(f.path);
+      } catch (_) {}
+    }
+    return gone;
   }
 
   /// Starts the host through autostart now (as a log on would): Windows runs the task,
@@ -780,6 +930,11 @@ class Autostart {
     for (final f in files) {
       _deleteFile(f);
     }
+    // Launchers earlier enables left for a host that was running then, and the pointer.
+    for (final f in _launcherFiles()) {
+      _deleteFile(f.path);
+    }
+    _deleteFile(_pointerPath);
     _deleteDirIfEmpty();
     // The compiled hosts too (one still running stays until it exits).
     pruneBuilds(const {});

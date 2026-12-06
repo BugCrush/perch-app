@@ -1,6 +1,7 @@
 import 'dart:convert';
 
 import 'package:flutter_test/flutter_test.dart';
+import 'package:perch_app/src/connection/host_connection.dart';
 import 'package:perch_app/src/connection/machine_store.dart';
 import 'package:perch_app/src/push/push_notes.dart';
 import 'package:perch_app/src/push/push_registrar.dart';
@@ -29,6 +30,15 @@ class FakeSink implements NotificationSink {
 }
 
 void main() {
+  test('a removed machine\'s notifications are told apart by their payload', () {
+    final mine = const PushTap(machineId: 'mid-desk', sessionId: 's1').encode();
+    final other = const PushTap(machineId: 'mid-other', sessionId: 's1').encode();
+    expect(notificationIsFor(mine, 'mid-desk'), isTrue);
+    expect(notificationIsFor(other, 'mid-desk'), isFalse);
+    expect(notificationIsFor(null, 'mid-desk'), isFalse);
+    expect(notificationIsFor('not json', 'mid-desk'), isFalse);
+  });
+
   final desk = testMachine(id: 'mid-desk', label: 'Desk', relayUrl: 'https://relay.example');
   final laptop = testMachine(id: 'mid-laptop', label: 'Laptop', secret: List.filled(32, 7));
 
@@ -123,6 +133,25 @@ void main() {
       expect(sink.shown.last.body, 'Fix login: finished');
     });
 
+    test('a session muted under the id it had before it moved stays muted', () async {
+      SharedPreferences.setMockInitialValues({});
+      await MachineStore().save(desk);
+      final prefs = SessionPrefs();
+      await prefs.mute('mid-desk', 's1');
+      final sink = FakeSink();
+      const moved = PushNote(
+          title: 'Desk',
+          body: 'Fix login: finished',
+          machineId: 'mid-desk',
+          sessionId: 'pid:42',
+          kind: PushKinds.finished,
+          formerIds: {
+            'pid:42': ['s1']
+          });
+      expect(await showPushFromStore({'m': 'mid-desk', 'p': sealed(desk, moved)}, sink), isNull);
+      expect(sink.shown, isEmpty);
+    });
+
     test('a withdraw cancels that session\'s notification', () async {
       final sink = FakeSink();
       const w = PushNote(machineId: 'mid-desk', sessionId: 's1', kind: PushKinds.withdraw);
@@ -159,6 +188,47 @@ void main() {
       expect(notificationIdFor('a', 's1'), notificationIdFor('a', 's1'));
       expect(PushTap.decode('nonsense'), isNull);
       expect(PushTap.decode(null), isNull);
+    });
+  });
+
+  group('a button the background could not send', () {
+    final pressed = DateTime.utc(2026, 11, 28, 9);
+    final stop = PushTap(
+        machineId: 'mid-desk', sessionId: 's1', action: PushActions.stop, atMs: pressed.millisecondsSinceEpoch);
+
+    test('keeps the time it was pressed', () {
+      expect(PushTap.decode(stop.encode()), stop);
+      expect(PushTap.decode(stop.encode())!.atMs, pressed.millisecondsSinceEpoch);
+      expect(const PushTap(machineId: 'm', sessionId: 's').withAction(PushActions.stop, atMs: 5).atMs, 5);
+    });
+
+    test('is sent while fresh, dropped when stale, and a failure is said', () async {
+      final channels = FakeChannels();
+      final c = HostConnection(testMachine(id: 'mid-desk'), channelFactory: channels.factory);
+      addTearDown(c.dispose);
+      // Hours later: not sent at all.
+      final late = await sendTappedAction(c, stop, now: pressed.add(const Duration(hours: 3)));
+      expect(late, TappedAction.expired);
+      expect(channels.hosts, isEmpty);
+      expect(tappedActionNote(late, stop), contains('too long ago'));
+      // A minute later: sent once online.
+      final fresh = sendTappedAction(c, stop, now: pressed.add(const Duration(minutes: 1)));
+      await eventually(() => channels.hosts.isNotEmpty);
+      channels.last.send(welcome);
+      expect(await fresh, TappedAction.sent);
+      expect(tappedActionNote(TappedAction.sent, stop), isNull);
+      await eventually(() => channels.last.messages.whereType<Interrupt>().isNotEmpty);
+      // The machine cannot be reached in time: said, not swallowed.
+      channels.modeFor = (_) => FakeMode.silent;
+      final offline = HostConnection(testMachine(id: 'mid-desk'),
+          channelFactory: channels.factory, lanTimeout: const Duration(milliseconds: 50));
+      addTearDown(offline.dispose);
+      final failed = await sendTappedAction(offline, stop,
+          now: pressed.add(const Duration(minutes: 1)), within: const Duration(milliseconds: 200));
+      expect(failed, TappedAction.failed);
+      expect(tappedActionNote(failed, stop), contains("Couldn't reach"));
+      // A plain tap sends nothing.
+      expect(await sendTappedAction(c, const PushTap(machineId: 'mid-desk', sessionId: 's1')), TappedAction.none);
     });
   });
 

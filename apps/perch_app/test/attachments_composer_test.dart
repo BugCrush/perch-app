@@ -7,9 +7,11 @@ import 'package:flutter_test/flutter_test.dart';
 import 'package:material_ui/material_ui.dart';
 import 'package:perch_app/src/connection/host_connection.dart';
 import 'package:perch_app/src/ui/attachment_chips.dart';
+import 'package:perch_app/src/ui/drafts.dart';
 import 'package:perch_app/src/ui/glass/widgets.dart' show GlassOrb;
 import 'package:perch_app/src/ui/session_screen.dart';
 import 'package:perch_protocol/perch_protocol.dart';
+import 'package:shared_preferences/shared_preferences.dart';
 
 import 'fakes.dart';
 import 'glass_harness.dart';
@@ -36,6 +38,8 @@ void main() {
   late FakePicker picker;
 
   setUp(() {
+    SharedPreferences.setMockInitialValues({});
+    Drafts.reset();
     channels = FakeChannels();
     picker = FakePicker();
   });
@@ -162,5 +166,50 @@ void main() {
     await pick(tester, 'File', PickedFile(name: 'huge.mov', bytes: Uint8List(0), size: maxAttachmentBytes + 1));
     expect(find.text('Files up to 20 MB'), findsOneWidget);
     expect(sent<AttachStart>(), isEmpty);
+  });
+
+  /// Leaves the conversation (its screen goes) and comes back to it.
+  Future<void> leaveAndReturn(WidgetTester tester) async {
+    await tester.pumpWidget(glassApp(const SizedBox()));
+    await tester.pumpWidget(glassApp(SessionScreen(connection: conn, sessionId: 's1', picker: picker)));
+    await settle(tester);
+  }
+
+  testWidgets('a finished attachment stays with the draft when the conversation is left', (tester) async {
+    await open(tester);
+    await pick(tester, 'Photo', PickedFile(name: 'x.png', bytes: png(), mime: 'image/png'));
+    final start = sent<AttachStart>().single;
+    await hostSends(tester, AttachDone(uploadId: start.uploadId, path: path));
+    await tester.enterText(composer(), 'Look');
+    await tester.pump();
+    await leaveAndReturn(tester);
+    expect(tester.widget<TextField>(composer()).controller!.text, 'Look');
+    expect(find.byKey(const ValueKey('attachment-chip')), findsOneWidget);
+    expect(find.text('x.png'), findsOneWidget);
+    // Kept on the phone too.
+    await Drafts.flush();
+    Drafts.reset();
+    await Drafts.load();
+    await leaveAndReturn(tester);
+    expect(find.byKey(const ValueKey('attachment-chip')), findsOneWidget);
+    expect(sendEnabled(tester), isTrue);
+    await tester.tap(find.byKey(const ValueKey('send')));
+    await settle(tester);
+    expect(sent<SendMessage>().single.text, 'Look\n@$path');
+    await leaveAndReturn(tester);
+    expect(find.byKey(const ValueKey('attachment-chip')), findsNothing, reason: 'sent: the draft is gone');
+  });
+
+  testWidgets('Back while a file uploads asks first', (tester) async {
+    await tester.pumpWidget(glassApp(const SizedBox()));
+    await open(tester);
+    await pick(tester, 'File', PickedFile(name: 'notes.pdf', bytes: png()));
+    await tester.tap(find.byKey(const ValueKey('back')));
+    await tester.pumpAndSettle();
+    expect(find.text('Leave while a file uploads?'), findsOneWidget);
+    await tester.tap(button('Cancel'));
+    await tester.pumpAndSettle();
+    expect(find.byType(SessionScreen), findsOneWidget);
+    expect(sent<AttachCancel>(), isEmpty);
   });
 }

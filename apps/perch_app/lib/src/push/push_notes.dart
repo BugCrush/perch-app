@@ -26,6 +26,10 @@ int notificationIdFor(String machineId, String sessionId) {
   return h & 0x7fffffff;
 }
 
+/// Whether a notification in the tray (by its [payload]) is about [machineId]: those go
+/// when the machine is removed from the phone.
+bool notificationIsFor(String? payload, String machineId) => PushTap.decode(payload)?.machineId == machineId;
+
 /// The buttons on a notification.
 abstract final class PushActions {
   /// "Usage is back": send please continue to every session still paused.
@@ -63,15 +67,26 @@ class PushTap {
 
   /// What to do as well ([PushActions.continueNow], [PushActions.stop]); null: just open.
   final String? action;
-  const PushTap({required this.machineId, required this.sessionId, this.promptId, this.action});
 
-  /// The machine's own usage-limit notification (opens the machine, not a session).
-  bool get forMachine => sessionId == usageLimitPushId || sessionId == relayPoolPushId;
+  /// When [action]'s button was pressed (ms since the epoch; null: a notification from an
+  /// older app, which said nothing).
+  final int? atMs;
+  const PushTap({required this.machineId, required this.sessionId, this.promptId, this.action, this.atMs});
 
-  PushTap withAction(String? a) => PushTap(machineId: machineId, sessionId: sessionId, promptId: promptId, action: a);
+  /// A notification about the machine, not a session (its usage limit, the relay pool,
+  /// Claude Code changed): opens the machine.
+  bool get forMachine => sessionId == usageLimitPushId || sessionId == relayPoolPushId || sessionId == driftPushId;
 
-  String encode() => jsonEncode(
-      {'m': machineId, 's': sessionId, if (promptId != null) 'p': promptId, if (action != null) 'a': action});
+  PushTap withAction(String? a, {int? atMs}) =>
+      PushTap(machineId: machineId, sessionId: sessionId, promptId: promptId, action: a, atMs: atMs);
+
+  String encode() => jsonEncode({
+        'm': machineId,
+        's': sessionId,
+        if (promptId != null) 'p': promptId,
+        if (action != null) 'a': action,
+        if (atMs != null) 'at': atMs,
+      });
 
   static PushTap? decode(String? payload) {
     if (payload == null || payload.isEmpty) return null;
@@ -82,7 +97,8 @@ class PushTap {
           machineId: j['m'] as String,
           sessionId: j['s'] as String,
           promptId: j['p'] as String?,
-          action: j['a'] is String ? j['a'] as String : null);
+          action: j['a'] is String ? j['a'] as String : null,
+          atMs: j['at'] is int ? j['at'] as int : null);
     } catch (_) {
       return null;
     }
@@ -94,10 +110,11 @@ class PushTap {
       other.machineId == machineId &&
       other.sessionId == sessionId &&
       other.promptId == promptId &&
-      other.action == action;
+      other.action == action &&
+      other.atMs == atMs;
 
   @override
-  int get hashCode => Object.hash(machineId, sessionId, promptId, action);
+  int get hashCode => Object.hash(machineId, sessionId, promptId, action, atMs);
 }
 
 /// The message a notification button sends to the host (null: it only opens the app).
@@ -107,6 +124,55 @@ ClientMessage? pushActionMessage(PushTap t) => switch (t.action) {
       PushActions.stop => Interrupt(sessionId: t.sessionId),
       _ => null,
     };
+
+/// How old a pressed button may be when the app sends it after all: a Stop or Continue
+/// hours later is no longer what the owner meant.
+const pushActionMaxAge = Duration(minutes: 5);
+
+/// What became of a tapped notification's button ([sendTappedAction]).
+enum TappedAction {
+  /// No button: the tap only opens.
+  none,
+
+  /// The machine has it.
+  sent,
+
+  /// Pressed more than [pushActionMaxAge] ago: not sent.
+  expired,
+
+  /// The machine could not be reached in time: not sent.
+  failed,
+}
+
+/// Sends the button of a tapped notification (the one the background could not send) once
+/// [c] is online, unless it was pressed more than [maxAge] ago. A tap from an older app's
+/// notification (no time) is sent as before.
+Future<TappedAction> sendTappedAction(HostConnection c, PushTap tap,
+    {DateTime? now,
+    Duration maxAge = pushActionMaxAge,
+    Duration within = const Duration(seconds: 20)}) async {
+  final message = pushActionMessage(tap);
+  if (message == null) return TappedAction.none;
+  final at = tap.atMs;
+  if (at != null && (now ?? DateTime.now()).millisecondsSinceEpoch - at > maxAge.inMilliseconds) {
+    return TappedAction.expired;
+  }
+  return await c.sendWhenOnline(message, within: within) ? TappedAction.sent : TappedAction.failed;
+}
+
+/// What the app tells the owner about [r] (null: nothing to say).
+String? tappedActionNote(TappedAction r, PushTap tap) {
+  final stop = tap.action == PushActions.stop;
+  return switch (r) {
+    TappedAction.expired => stop
+        ? 'Stop was not sent: it was pressed too long ago. Stop the session here if it still runs.'
+        : 'Continue was not sent: it was pressed too long ago. Continue here if the work is still paused.',
+    TappedAction.failed => stop
+        ? "Couldn't reach the machine to stop the session. Stop it here once it is online."
+        : "Couldn't reach the machine to continue. Continue here once it is online.",
+    _ => null,
+  };
+}
 
 /// Where notifications go (the platform's notification tray; a fake in tests).
 abstract interface class NotificationSink {
@@ -145,11 +211,8 @@ Future<PushNote?> handlePushData(Map<String, dynamic> data, List<Machine> machin
     return note;
   }
   if (note.kind == PushKinds.resumedChanged && foreground) return null;
-  if (note.sessionIds.isNotEmpty) {
-    if (muted != null && note.sessionIds.every((s) => muted(mid, s))) return null;
-  } else if (muted?.call(mid, note.sessionId) ?? false) {
-    return null;
-  }
+  // A session muted under any id it had (it may have moved to a new one).
+  if (muted != null && note.isMuted((s) => muted(mid, s))) return null;
   await sink.show(
     id: id,
     // This device's alias for the machine wins over the name the host sealed in.

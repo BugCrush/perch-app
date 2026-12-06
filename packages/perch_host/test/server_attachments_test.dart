@@ -1,11 +1,13 @@
 // Attachments over the channel: a full device uploads a file in pieces into a session's folder
 // (or a folder chosen for a new session); watch-only devices are refused; a dropped connection
 // leaves no partial file behind.
+import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
 import 'dart:math';
 
 import 'package:crypto/crypto.dart';
+import 'package:perch_host/src/attachments.dart';
 import 'package:perch_host/src/host_state.dart';
 import 'package:perch_host/src/server.dart';
 import 'package:perch_host/src/session_manager.dart';
@@ -177,12 +179,85 @@ void main() {
     await waitUntil(() => names(attachments(work)).isEmpty);
   });
 
+  test('quitting deletes the partial files of uploads in progress before close returns', () async {
+    final c = await phone();
+    final bytes = bytesOf(4 * attachmentPieceBytes);
+    c.send(AttachStart(uploadId: 'quit', cwd: work.path, name: 'a.bin', size: bytes.length));
+    await c.next<AttachAccepted>();
+    sendPieces(c, 'quit', bytes, to: 2);
+    await waitUntil(() => names(attachments(work)).contains('.partial-quit'));
+    await server.close();
+    expect(names(attachments(work)), isEmpty);
+  });
+
+  test('at start, old partial files in the folders of known sessions are swept, other folders untouched', () async {
+    final other = Directory('${tmp.path}${sep}other')..createSync();
+    final s = await manager.start(cwd: work.path, prompt: 'quick');
+    await waitUntil(() => manager.summaryOf(s.id) != null);
+    for (final f in [work, other]) {
+      final d = attachments(f)..createSync();
+      File('${d.path}$sep.partial-old')
+        ..writeAsStringSync('x')
+        ..setLastModifiedSync(DateTime.now().subtract(const Duration(hours: 2)));
+      File('${d.path}$sep.partial-new').writeAsStringSync('x');
+    }
+    await server.sweepAttachmentPartials();
+    expect(names(attachments(work)), ['.partial-new']);
+    expect(names(attachments(other))..sort(), ['.partial-new', '.partial-old']);
+  });
+
   test('cancel deletes the partial', () async {
     final c = await phone();
     c.send(AttachStart(uploadId: 'cx', cwd: work.path, name: 'a.bin', size: 10));
     await c.next<AttachAccepted>();
     c.send(const AttachCancel(uploadId: 'cx'));
     await waitUntil(() => names(attachments(work)).isEmpty);
+  });
+
+  group('a cancel or a drop while the file gets its name', () {
+    late _GatedFinish store;
+    setUp(() async {
+      await server.close();
+      store = _GatedFinish();
+      server = PerchServer(
+          manager: manager, state: state, machineName: 'm', bindAddress: '127.0.0.1', port: 0, attachments: store);
+      port = await server.start();
+    });
+
+    Future<TestClient> renamed(String id, List<int> bytes) async {
+      final c = await phone();
+      c.send(AttachStart(uploadId: id, cwd: work.path, name: 'a.bin', size: bytes.length));
+      await c.next<AttachAccepted>();
+      sendPieces(c, id, bytes);
+      c.send(AttachEnd(uploadId: id, sha256: sha256.convert(bytes).toString()));
+      await store.renamed.future;
+      expect(names(attachments(work)).single, endsWith('_a.bin'));
+      return c;
+    }
+
+    test('cancel: no success, and the file is deleted', () async {
+      final bytes = bytesOf(10);
+      final c = await renamed('late', bytes);
+      c.send(const AttachCancel(uploadId: 'late'));
+      // The cancel is handled before the gate opens: a list request answered proves it.
+      final mark = c.received.length;
+      c.send(const ListSessions());
+      await c.next<Sessions>(from: mark);
+      store.gate.complete();
+      await waitUntil(() => names(attachments(work)).isEmpty);
+      final mark2 = c.received.length;
+      c.send(const ListSessions());
+      await c.next<Sessions>(from: mark2);
+      expect(c.received.whereType<AttachDone>(), isEmpty);
+    });
+
+    test('drop: the file is deleted', () async {
+      final c = await renamed('gone', bytesOf(10));
+      await c.close();
+      await waitUntil(() => server.connectedDevices == 0);
+      store.gate.complete();
+      await waitUntil(() => names(attachments(work)).isEmpty);
+    });
   });
 
   test('two uploads interleaved on one connection land as two correct files', () async {
@@ -202,4 +277,17 @@ void main() {
     expect(File('${work.path}/${dx.path}').readAsBytesSync(), x);
     expect(File('${work.path}/${dy.path}').readAsBytesSync(), y);
   });
+}
+
+/// Holds a finished upload after its rename until [gate] opens.
+class _GatedFinish extends AttachmentStore {
+  final renamed = Completer<void>();
+  final gate = Completer<void>();
+  @override
+  Future<String> finish(String uploadId, String sha256) async {
+    final path = await super.finish(uploadId, sha256);
+    renamed.complete();
+    await gate.future;
+    return path;
+  }
 }

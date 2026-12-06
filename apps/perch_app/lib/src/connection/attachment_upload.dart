@@ -55,7 +55,7 @@ class Attachment extends ChangeNotifier {
 
   Attachment._(this.name, this._bytes, this.mime, this.sessionId, this.cwd, {int? size})
       : size = size ?? _bytes.length,
-        thumbnailBytes = _isImage(name, mime) ? _bytes : null;
+        thumbnailBytes = _isImage(name, mime) && _bytes.isNotEmpty ? _bytes : null;
 
   /// The picked bytes (kept for Retry, and for the conversation's thumbnail once sent).
   Uint8List get bytes => _bytes;
@@ -119,6 +119,18 @@ class AttachmentUploader extends ChangeNotifier {
     } else {
       _start(a);
     }
+    notifyListeners();
+    return a;
+  }
+
+  /// A file uploaded earlier and kept with a draft: done, at [path] (its bytes are not on
+  /// the phone any more: no thumbnail).
+  Attachment restore({required String name, required String path, required int size, String? mime, String? sessionId}) {
+    final a = Attachment._(name, Uint8List(0), mime, sessionId, null, size: size);
+    a.state = AttachmentState.done;
+    a.sent = size;
+    a.path = path;
+    _items.add(a);
     notifyListeners();
     return a;
   }

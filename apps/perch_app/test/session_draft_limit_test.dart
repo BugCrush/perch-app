@@ -92,6 +92,86 @@ void main() {
     });
   });
 
+  group('typed into the terminal but not sent', () {
+    Future<void> connectExternal(WidgetTester tester) async {
+      opened = true;
+      conn = HostConnection(testMachine(id: 'm', label: 'Desk', lan: ['10.0.0.1:8787']), channelFactory: channels.factory);
+      conn.connect();
+      channels.last.send(welcome);
+      channels.last.send(Sessions(sessions: [
+        summary('s1', name: 'Fix login', origin: SessionOrigin.external),
+        summary('s2', name: 'Docs', origin: SessionOrigin.external),
+      ]));
+      await tester.runAsync(() => eventually(() => conn.link.value == LinkState.online && conn.sessions.value.isNotEmpty));
+      tallPhone(tester, height: 2340);
+    }
+
+    Future<void> hostSends(WidgetTester tester, HostMessage m) async {
+      channels.last.send(m);
+      await tester.runAsync(() => pump(30));
+      await tester.pumpAndSettle();
+    }
+
+    Future<String> send(WidgetTester tester, String text) async {
+      await tester.enterText(composer(), text);
+      await tester.tap(find.byKey(const ValueKey('send')));
+      await tester.runAsync(() => pump(30));
+      await tester.pumpAndSettle();
+      return channels.last.messages.whereType<SendMessage>().last.ref!;
+    }
+
+    ErrorMessage notSent(String? ref) => ErrorMessage(
+        code: ErrorCodes.typedNotSent,
+        message: 'Your message was typed into the terminal on this machine but not sent: press Enter there.',
+        ref: ref);
+
+    testWidgets('the text is kept on the phone and shown, but not put back into the composer', (tester) async {
+      await connectExternal(tester);
+      await open(tester, 's1');
+      final ref = await send(tester, 'Keep going');
+      await hostSends(tester, notSent(ref));
+      expect(typed(tester), isEmpty, reason: 'sending it again would type it twice');
+      expect(find.byKey(const ValueKey('unsent')), findsOneWidget);
+      expect(find.textContaining('Keep going'), findsOneWidget);
+      expect(Drafts.unsent('m', 's1'), 'Keep going');
+
+      // Still there after leaving the conversation.
+      await tester.pumpWidget(glassApp(const SizedBox()));
+      await tester.pumpAndSettle();
+      await open(tester, 's1');
+      expect(find.byKey(const ValueKey('unsent')), findsOneWidget);
+      expect(typed(tester), isEmpty);
+
+      // Dismissed: gone for good.
+      await tester.tap(find.byKey(const ValueKey('unsent-dismiss')));
+      await tester.pumpAndSettle();
+      expect(find.byKey(const ValueKey('unsent')), findsNothing);
+      expect(Drafts.unsent('m', 's1'), '');
+    });
+
+    testWidgets("another request's typing error does not reach this conversation", (tester) async {
+      await connectExternal(tester);
+      await open(tester, 's1');
+      await send(tester, 'Keep going');
+      // A task run or /rename elsewhere could not type: its error names its own request.
+      await hostSends(tester, notSent('someoneelse1'));
+      await hostSends(tester, const ErrorMessage(code: ErrorCodes.cannotType, message: 'Could not type', ref: 'someoneelse2'));
+      expect(find.byKey(const ValueKey('unsent')), findsNothing);
+      expect(find.text('Perch cannot type into this terminal'), findsNothing);
+      expect(find.textContaining('not sent: press Enter'), findsNothing);
+      expect(Drafts.unsent('m', 's1'), '');
+    });
+
+    testWidgets('an older host names no request: its errors are taken as before', (tester) async {
+      await connectExternal(tester);
+      await open(tester, 's1');
+      await send(tester, 'Keep going');
+      await hostSends(tester, notSent(null));
+      expect(find.byKey(const ValueKey('unsent')), findsOneWidget);
+      expect(Drafts.unsent('m', 's1'), 'Keep going');
+    });
+  });
+
   group('usage limit in the conversation', () {
     UsageLimit limit(List<String> paused) => UsageLimit(
           resetsAtMs: DateTime.now().add(const Duration(hours: 2)).millisecondsSinceEpoch,

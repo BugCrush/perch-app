@@ -162,6 +162,32 @@ void main() {
     await s.dispose();
   });
 
+  test('a host clock running fast: refused again right after the new day, it tries every few minutes, not tomorrow', () async {
+    giveKey();
+    relay.limited = true;
+    board.edit(RecordKinds.task, 't1', {
+      'content': {'title': 'Idea'}
+    });
+    final s = sync();
+    now = DateTime.utc(2026, 11, 24, 23, 50);
+    await s.syncNow();
+    int puts() => relay.calls.where((c) => c.startsWith('PUT')).length;
+    expect(puts(), 1);
+    // The host's 00:00 UTC comes before the relay's: still refused.
+    now = DateTime.utc(2026, 11, 25, 0, 0, 30);
+    await s.syncNow();
+    expect(puts(), 2);
+    now = DateTime.utc(2026, 11, 25, 0, 2);
+    await s.syncNow();
+    expect(puts(), 2, reason: 'not every sync');
+    now = DateTime.utc(2026, 11, 25, 0, 6);
+    relay.limited = false;
+    await s.syncNow();
+    expect(puts(), 3, reason: 'a few minutes later, not the next day');
+    expect(relay.boards[state.boardId]!.keys, ['task/t1']);
+    await s.dispose();
+  });
+
   test('relay_usage_lines_show_the_machine_and_the_board_against_the_caps', () async {
     giveKey();
     final asked = <String>[];
@@ -194,6 +220,31 @@ void main() {
     expect(relay.deleted, {oldId});
     expect(state.oldBoards, isEmpty);
     expect(log.join('\n'), isNot(contains(state.boardKey!)));
+    await s.dispose();
+  });
+
+  test('after a removal the old board is deleted without taking what was written to it (the removed device has its key)', () async {
+    giveKey();
+    board.edit(RecordKinds.task, 't1', {
+      'content': {'title': 'Idea'}
+    });
+    final s = sync();
+    await s.syncNow();
+    final oldId = state.boardId!, oldKey = state.boardKeyBytes!;
+    state.approveDevice('dev-gone', name: 'Gone', permission: DevicePermissions.full);
+    state.removeDevice('dev-gone'); // rotates
+    // The removed device writes to the board it still has the key of.
+    final theirs = Board()
+      ..put(RecordKinds.task, 'evil', {
+        'content': {'title': 'Planted'}
+      }, HlcClock('gone'));
+    await BoardRelaySync(relayUrl: state.relayUrl!, boardId: oldId, boardKey: oldKey, http: relay.call).syncOnce(theirs, clock: HlcClock('gone'));
+    expect(relay.boards[oldId]!.keys, contains('task/evil'));
+    await s.syncNow();
+    expect(board.board.get(RecordKinds.task, 'evil'), isNull);
+    expect(relay.boards[state.boardId]!.keys, ['task/t1']);
+    expect(relay.deleted, {oldId});
+    expect(state.oldBoards, isEmpty);
     await s.dispose();
   });
 

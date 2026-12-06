@@ -7,6 +7,7 @@ import 'package:perch_app/src/connection/machine_store.dart';
 import 'package:perch_app/src/connection/pair_links.dart';
 import 'package:perch_app/src/state/providers.dart';
 import 'package:perch_app/src/ui/add_machine_screen.dart';
+import 'package:perch_app/src/ui/app_lock.dart';
 import 'package:perch_app/src/ui/app_menu.dart';
 import 'package:perch_app/src/ui/glass/settings.dart';
 import 'package:perch_app/src/ui/home_screen.dart';
@@ -17,6 +18,7 @@ import 'package:perch_app/src/ui/sessions_screen.dart';
 import 'package:perch_protocol/perch_protocol.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 
+import 'app_lock_test.dart' show FakeAuth;
 import 'fakes.dart';
 import 'glass_harness.dart';
 
@@ -40,12 +42,13 @@ void main() {
     await tester.pumpAndSettle();
   }
 
-  Future<void> pumpScreen(WidgetTester tester, {QrScannerBuilder? scanner}) async {
+  Future<void> pumpScreen(WidgetTester tester, {QrScannerBuilder? scanner, Authenticator? auth}) async {
     tallPhone(tester);
     await tester.pumpWidget(ProviderScope(
       overrides: [
         channelFactoryProvider.overrideWithValue(channels.factory),
         qrScannerProvider.overrideWithValue(scanner),
+        if (auth != null) authenticatorProvider.overrideWithValue(auth),
       ],
       child: glassApp(const HomeScreen()),
     ));
@@ -380,6 +383,51 @@ void main() {
     expect(find.text('devbox'), findsNothing);
     final saved = await tester.runAsync(() => MachineStore().load());
     expect(saved, isEmpty);
+  });
+
+  testWidgets('removing_a_machine_needs_the_phones_screen_lock_after_the_confirmation', (tester) async {
+    // The owner: only a passed fingerprint (or the phone's PIN) removes a machine.
+    final auth = FakeAuth()..answer = false;
+    seed([testMachine(label: 'Desk').toJson()]);
+    await pumpScreen(tester, auth: auth);
+    channels.last.send(welcome);
+    channels.last.send(const Sessions(sessions: []));
+    await settle(tester);
+    await openMenu(tester);
+    await tester.tap(find.text('Remove machine…'));
+    await tester.pumpAndSettle();
+    await tapDanger(tester, 'Remove machine');
+    await settle(tester);
+    expect(auth.asked, 1);
+    expect(auth.lastReason, contains('devbox'));
+    expect(find.text('devbox'), findsOneWidget, reason: 'the check failed: the machine stays');
+    expect(await tester.runAsync(() => MachineStore().load()), hasLength(1));
+
+    auth.answer = true;
+    await openMenu(tester);
+    await tester.tap(find.text('Remove machine…'));
+    await tester.pumpAndSettle();
+    await tapDanger(tester, 'Remove machine');
+    await settle(tester);
+    expect(auth.asked, 2);
+    expect(find.text('devbox'), findsNothing);
+    expect(await tester.runAsync(() => MachineStore().load()), isEmpty);
+  });
+
+  testWidgets('a_phone_without_a_screen_lock_removes_a_machine_after_the_confirmation_alone', (tester) async {
+    final auth = FakeAuth()..available = false;
+    seed([testMachine(label: 'Desk').toJson()]);
+    await pumpScreen(tester, auth: auth);
+    channels.last.send(welcome);
+    channels.last.send(const Sessions(sessions: []));
+    await settle(tester);
+    await openMenu(tester);
+    await tester.tap(find.text('Remove machine…'));
+    await tester.pumpAndSettle();
+    await tapDanger(tester, 'Remove machine');
+    await settle(tester);
+    expect(auth.asked, 0);
+    expect(find.text('devbox'), findsNothing);
   });
 
   testWidgets('kill_switch_on_the_first_screen_asks_then_stops_every_machine', (tester) async {

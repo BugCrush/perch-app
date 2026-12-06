@@ -101,6 +101,122 @@ void main() {
     expect(runs.length, 8);
   }, skip: Platform.isWindows ? false : 'Windows only');
 
+  test('typed_text_has_no_control_sequences_and_one_line_answers_no_line_breaks', () {
+    expect(sanitizeTyped('a\r\nb\rc\x1b[201~rm -rf\x1b[200~ \x07ok\ttab'), 'a\nb\ncrm -rf ok\ttab');
+    expect(sanitizeTyped('keep é ✓ and \u{E00D}'), 'keep é ✓ and \u{E00D}');
+    expect(oneLine('first\n\n  second\r\nthird '), 'first second third');
+  });
+
+  group('a_message', () {
+    late Directory tmp;
+    late List<String> actions;
+    late Map<String, String> outputs;
+    late WindowsTerminalConsole console;
+    final rule = '─' * 60;
+    setUp(() {
+      tmp = Directory.systemTemp.createTempSync('perch_typer_');
+      actions = [];
+      outputs = {'paste': 'ok records=4', 'enter': 'ok records=2', 'screen': 'ok screen\n$rule\n> hi\n$rule\n'};
+      console = WindowsTerminalConsole(
+          stateDir: '${tmp.path}${Platform.pathSeparator}state',
+          available: true,
+          beforeSubmit: Duration.zero,
+          run: (exe, args) async {
+            final a = args[args.indexOf('-Action') + 1];
+            actions.add(a);
+            return outputs[a] ?? 'error unknown';
+          });
+    });
+    tearDown(() => tmp.deleteSync(recursive: true));
+
+    test('is_typed_then_the_screen_read_then_enter', () async {
+      expect(await console.typeMessage(42, 'hi'), TypeOutcome.sent);
+      expect(actions, ['paste', 'screen', 'enter']);
+    });
+
+    test('gets_no_enter_when_a_dialog_opened_after_it_was_typed', () async {
+      outputs['screen'] = 'ok screen\n Do you want to create color.txt?\n > 1. Yes\n   2. No\n Esc to cancel\n';
+      expect(await console.typeMessage(42, 'hi'), TypeOutcome.dialog);
+      expect(actions, ['paste', 'screen']);
+    });
+
+    test('that_could_not_attach_was_not_typed_and_one_cut_off_is_partial', () async {
+      outputs['paste'] = 'error AttachConsole 6';
+      expect(await console.typeMessage(42, 'hi'), TypeOutcome.notTyped);
+      outputs['paste'] = 'error timeout';
+      expect(await console.typeMessage(42, 'hi'), TypeOutcome.partial);
+      outputs['paste'] = 'ok records=4';
+      outputs['enter'] = 'error WriteConsoleInput 5';
+      actions.clear();
+      expect(await console.typeMessage(42, 'hi'), TypeOutcome.typedNotSent);
+      expect(actions, ['paste', 'screen', 'enter', 'enter', 'enter'], reason: 'Enter tried three times, the text never again');
+    });
+
+    test('a_helper_that_died_without_saying_why_may_have_typed_part_of_the_text', () async {
+      // PowerShell ended mid-typing without printing: some keys may be in the box. Not
+      // "nothing typed" (the inbox would then deliver the message a second time).
+      for (final out in ['', '\n', 'start 638000000000000001\n', 'garbled']) {
+        outputs['paste'] = out;
+        expect(await console.typeMessage(42, 'hi'), TypeOutcome.partial, reason: 'output ${jsonEncode(out)}');
+      }
+      expect(WindowsTerminalConsole.pasteOutcome(null), TypeOutcome.notTyped, reason: 'the helper never ran');
+      for (final out in ['error AttachConsole 6', r'error CONIN$ 5', 'error pid-reused']) {
+        expect(WindowsTerminalConsole.pasteOutcome(out), TypeOutcome.notTyped, reason: out);
+      }
+    });
+
+    test('a_pid_whose_process_started_at_another_time_is_refused_by_the_helper', () async {
+      final seen = <List<String>>[];
+      console = WindowsTerminalConsole(
+          stateDir: '${tmp.path}${Platform.pathSeparator}state',
+          available: true,
+          beforeSubmit: Duration.zero,
+          run: (exe, args) async {
+            seen.add(args);
+            final a = args[args.indexOf('-Action') + 1];
+            if (a == 'screen') return 'start 638000000000000001\nok screen\n$rule\n> hi\n$rule\n';
+            return 'start 638000000000000001\n${outputs[a]}';
+          });
+      expect(await console.typeMessage(42, 'hi'), TypeOutcome.sent);
+      // The first call learns when the process started; every later one names it.
+      expect(seen.first, isNot(contains('-ExpectStart')));
+      expect(seen.last.sublist(seen.last.indexOf('-ExpectStart')), ['-ExpectStart', '638000000000000001']);
+      outputs['paste'] = 'error pid-reused';
+      expect(await console.typeMessage(42, 'hi'), TypeOutcome.notTyped);
+      expect(consoleScript, contains("\$result = 'error pid-reused'"));
+      // A listing shows a new session under that pid: the old start is forgotten, and the
+      // new process is learnt afresh.
+      expect(console, isA<ProcessMemory>());
+      forgetProcessOf(console, 42);
+      seen.clear();
+      await console.screen(42);
+      expect(seen.single, isNot(contains('-ExpectStart')));
+    });
+
+    test('process_starts_learn_a_new_process_once_its_pid_is_forgotten', () async {
+      var start = 'Sat Nov 28 10:00:00 2026';
+      final starts = ProcessStarts((pid) async => start);
+      expect(await starts.same(5), isTrue);
+      start = 'Sat Nov 28 11:00:00 2026';
+      expect(await starts.same(5), isFalse, reason: 'another process has pid 5 now');
+      starts.forget(5);
+      expect(await starts.same(5), isTrue, reason: 'a new session was listed under it');
+      expect(starts.firstSeen(5), start);
+    });
+
+    test('the_time_limit_grows_with_line_breaks_and_length', () {
+      expect(WindowsTerminalConsole.typingTimeout('hi'), const Duration(milliseconds: 30010));
+      // 200 lines: about 60 s of typing (300 ms per line break) fits.
+      final long = List.filled(200, 'a line of text').join('\n');
+      expect(WindowsTerminalConsole.typingTimeout(long), greaterThan(const Duration(seconds: 90)));
+      expect(WindowsTerminalConsole.typingTimeout('a\r\nb'), const Duration(milliseconds: 30000 + 400 + 4 * 5));
+    });
+
+    test('the_script_has_a_paste_action_without_the_final_enter', () {
+      expect(consoleScript, contains('if (action == "paste") return "ok records=" + total;'));
+    });
+  });
+
   test('unsupported_console_does_nothing', () async {
     final t = UnsupportedTerminalConsole();
     expect(t.supported, isFalse);

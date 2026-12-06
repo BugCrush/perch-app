@@ -470,6 +470,39 @@ void main() {
     expect(r, isA<ErrorMessage>());
   });
 
+  test('request refs: the host echoes a ref on its errors, and sends none without one', () async {
+    final c = await paired();
+    expect(c.received.whereType<Welcome>().single.refs, isTrue);
+    c.send(const DeleteSession(sessionId: 'nope', ref: 'ref00001'));
+    final e = await c.next<ErrorMessage>();
+    expect(e.code, ErrorCodes.noSuchSession);
+    expect(e.ref, 'ref00001');
+    final mark = c.received.length;
+    c.send(const ResumeSession(sessionId: 'nope'));
+    final old = await c.next<ErrorMessage>(from: mark);
+    expect(old.ref, isNull, reason: 'an app without refs gets the errors it always got');
+    // A request the host cannot decode still has its ref read from the frame.
+    final mark2 = c.received.length;
+    c.raw('{"type":"somethingNew","ref":"ref00002"}');
+    final u = await c.next<ErrorMessage>(from: mark2);
+    expect(isUnknownMessageError(u), isTrue);
+    expect(u.ref, 'ref00002');
+    // A message to a session names its request too (the phone's conversation screen takes
+    // only its own message's typing errors).
+    final mark4 = c.received.length;
+    c.send(const SendMessage(sessionId: 'nope', text: 'hi', ref: 'ref00004'));
+    expect((await c.next<ErrorMessage>(from: mark4)).ref, 'ref00004');
+
+    c.send(StartSession(cwd: tmp.path, prompt: 'quick'));
+    final id = (await c.next<SessionUpdated>()).session.id;
+    final mark3 = c.received.length;
+    c.send(DeleteSession(sessionId: id, ref: 'ref00003'));
+    // Whatever answers it (here: Claude Code has not said the session's id yet) names the request.
+    final d = await c.next<HostMessage>(
+        from: mark3, where: (m) => m is SessionActionDone || (m is ErrorMessage && m.code != ErrorCodes.noSuchSession));
+    expect(switch (d) { SessionActionDone(:final ref) || ErrorMessage(:final ref) => ref, _ => null }, 'ref00003');
+  });
+
   test('an unknown message type is answered with the unknown-message error (what older hosts say)', () async {
     final c = await paired();
     c.raw('{"type":"somethingNew","sessionId":"s1"}');

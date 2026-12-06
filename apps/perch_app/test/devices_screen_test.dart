@@ -7,6 +7,7 @@ import 'package:perch_app/src/connection/host_connection.dart';
 import 'package:perch_app/src/connection/machine_store.dart';
 import 'package:perch_app/src/state/providers.dart';
 import 'package:perch_app/src/ui/add_machine_screen.dart' show qrScannerProvider;
+import 'package:perch_app/src/ui/app_lock.dart';
 import 'package:perch_app/src/ui/devices_screen.dart';
 import 'package:perch_app/src/ui/glass/widgets.dart' show GlassOrb;
 import 'package:perch_app/src/ui/home_screen.dart';
@@ -15,6 +16,7 @@ import 'package:perch_app/src/ui/session_screen.dart';
 import 'package:perch_protocol/perch_protocol.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 
+import 'app_lock_test.dart' show FakeAuth;
 import 'fakes.dart';
 import 'glass_harness.dart';
 
@@ -37,12 +39,13 @@ void main() {
     await tester.pumpAndSettle();
   }
 
-  Future<void> pumpHome(WidgetTester tester) async {
+  Future<void> pumpHome(WidgetTester tester, {Authenticator? auth}) async {
     tallPhone(tester);
     await tester.pumpWidget(ProviderScope(
       overrides: [
         channelFactoryProvider.overrideWithValue(channels.factory),
         qrScannerProvider.overrideWithValue(null),
+        if (auth != null) authenticatorProvider.overrideWithValue(auth),
       ],
       child: glassApp(const HomeScreen()),
     ));
@@ -147,6 +150,36 @@ void main() {
     // Making this phone watch only asks first.
     await tapKey(tester, 'permission-test-device');
     expect(find.text('Make this phone watch only?'), findsOneWidget);
+  });
+
+  testWidgets('removing a device needs the phone\'s screen lock after the confirmation', (tester) async {
+    final auth = FakeAuth()..answer = false;
+    await pumpHome(tester, auth: auth);
+    await hostSends(tester, fullWelcome);
+    await tester.longPress(find.text('devbox'));
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('Devices…'));
+    await settle(tester);
+    await hostSends(
+        tester,
+        const DevicesMessage(devices: [
+          DeviceInfo(
+              id: 'test-device', name: 'Android', permission: 'full', keyed: true, approvedAtMs: 1, thisDevice: true, connected: true),
+          DeviceInfo(id: 'old-phone-1', name: 'Old phone', permission: 'full', keyed: true, approvedAtMs: 1),
+        ], pending: []));
+    await tapKey(tester, 'remove-old-phone-1');
+    await tapDanger(tester, 'Remove device');
+    await settle(tester);
+    expect(auth.asked, 1);
+    expect(auth.lastReason, contains('Old phone'));
+    expect(channels.last.messages.whereType<RemoveDevice>(), isEmpty, reason: 'the check failed: nothing removed');
+
+    auth.answer = true;
+    await tapKey(tester, 'remove-old-phone-1');
+    await tapDanger(tester, 'Remove device');
+    await settle(tester);
+    expect(auth.asked, 2);
+    expect(channels.last.messages.whereType<RemoveDevice>().single.deviceId, 'old-phone-1');
   });
 
   testWidgets('watch only: the composer cannot send and cards cannot be answered', (tester) async {

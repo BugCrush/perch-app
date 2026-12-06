@@ -90,8 +90,18 @@ Uint8List _derive(List<int> secret, String label, {List<int> salt = const []}) =
 /// The token the host presents to the relay.
 String relayHostToken(List<int> secret) => base64UrlNoPad(_derive(secret, 'perch v1 relay host token'));
 
-/// The token devices present to the relay.
+/// The token devices present to the relay: one for every device of the machine (derived
+/// from the pairing secret). A device that has a token of its own registered at the relay
+/// ([relayOwnDeviceToken]) cannot use it any more.
 String relayDeviceToken(List<int> secret) => base64UrlNoPad(_derive(secret, 'perch v1 relay device token'));
+
+/// A device's own relay token, derived from its own device key (the key the host handed it
+/// at approval; never the key itself). The host registers its hash ([tokenHash]) with the
+/// relay (`PUT /m/<machine>/devices/<device>/token-hash`); from then on the relay takes only
+/// this token for that device id, so a removed device that still knows the pairing secret
+/// cannot act as another device there.
+String relayOwnDeviceToken(List<int> deviceKey) =>
+    base64UrlNoPad(_derive(deviceKey, 'perch v1 relay own device token'));
 
 /// What the relay stores for a token: lowercase hex SHA-256 of its UTF-8 text.
 String tokenHash(String token) => crypto.sha256.convert(utf8.encode(token)).toString();
@@ -272,6 +282,9 @@ class HostAccepted {
   /// keeps the one that opens it.
   SecureSession sessionFor(List<int> secret) => SecureSession._derive(secret, appNonce, hostNonce, host: true);
 }
+
+/// A new pairing proof for [Hello.proof]: 32 random bytes, base64url without padding.
+String newPairingProof([Random? random]) => base64UrlNoPad(randomBytes(pairingSecretLength, random));
 
 /// A new device key: 32 random bytes, base64url without padding.
 String newDeviceKey([Random? random]) => base64UrlNoPad(randomBytes(pairingSecretLength, random));

@@ -1,5 +1,6 @@
 // WebSocket wire messages: one JSON object per text frame, discriminated by "type".
 import 'dart:convert';
+import 'dart:math';
 
 import 'accounts.dart';
 import 'board.dart';
@@ -27,6 +28,12 @@ abstract final class ErrorCodes {
   /// A message was not typed: the terminal shows one of Claude Code's dialogs (answer it
   /// there first). No take-over: the dialog passes. Older apps show the message.
   static const terminalDialog = 'terminalDialog';
+
+  /// A message reached the terminal's input box but was not submitted (a dialog opened
+  /// after it was pasted, Enter could not be pressed, or the typing stopped part-way): it
+  /// waits there; sending it again would type it twice. No take-over. Apps that do not
+  /// know this code show the message text.
+  static const typedNotSent = 'typedNotSent';
   static const badRequest = 'badRequest';
 
   /// An older app asked to pair: the device waits until it is allowed at the machine,
@@ -101,10 +108,34 @@ Map<String, dynamic> _map(Object? v) {
 // ---------------------------------------------------------------- app -> host
 
 sealed class ClientMessage {
-  const ClientMessage();
+  /// The request's reference ([newRequestRef]), on the requests the app waits for an answer
+  /// to: the host puts it on the `error` or [SessionActionDone] that answers it. Optional both
+  /// ways: older apps send none, older hosts ignore it (and echo none).
+  final String? ref;
+  const ClientMessage({this.ref});
   String get type;
   Map<String, dynamic> fields() => const {};
-  Map<String, dynamic> toJson() => {'type': type, ...fields()};
+  Map<String, dynamic> toJson() => {'type': type, ...fields(), 'ref': ?ref};
+}
+
+final _refChars = 'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789';
+final _refRandom = Random.secure();
+
+/// A fresh request reference: 12 random letters and digits.
+String newRequestRef() =>
+    String.fromCharCodes([for (var i = 0; i < 12; i++) _refChars.codeUnitAt(_refRandom.nextInt(_refChars.length))]);
+
+/// A request reference as received: a string of 1 to 64 characters, else none.
+String? _ref(Map<String, dynamic> j) {
+  final r = j['ref'];
+  return r is String && r.isNotEmpty && r.length <= 64 ? r : null;
+}
+
+/// The `ref` of a client frame, also one [decodeClient] refuses (an unknown type, a bad
+/// field), so the host's refusal still names the request.
+String? clientRef(String frame) {
+  final j = _object(frame);
+  return j == null ? null : _ref(j);
 }
 
 /// The first message inside the encrypted channel. [code] is the retired phase 1 pairing
@@ -116,11 +147,42 @@ class Hello extends ClientMessage {
   /// The pairing scheme the app speaks: 2 = it waits for approval and takes its own
   /// device key. Null from older apps.
   final int? pairing;
-  const Hello({this.code = '', required this.deviceName, this.pairing});
+
+  /// Optional (newer apps): a random value the app makes for one request to pair with a
+  /// machine and sends with every hello until it has its device key. The host binds the
+  /// request, and handing over the key, to it: another app that only knows the pairing
+  /// secret and this device's id (sent in the clear) cannot take over the request or pick
+  /// up the key. Older hosts ignore it. See [newPairingProof].
+  final String? proof;
+
+  /// Optional (newer apps): the app reaches the relay with its own token
+  /// ([relayOwnDeviceToken]) once it has its device key, so the host may register that
+  /// token's hash with the relay. Older apps never send it: the host registers nothing for
+  /// them and they keep the machine's shared device token. Older hosts ignore it.
+  final bool relayToken;
+
+  /// Optional (newer apps): the notification kinds ([PushKinds]) this app shows that the
+  /// apps of 1.1.0 did not (such as [PushKinds.drift]); the host sends those kinds only to
+  /// apps that name them. Older apps never send it; older hosts ignore it.
+  final List<String> pushKinds;
+  const Hello(
+      {this.code = '',
+      required this.deviceName,
+      this.pairing,
+      this.proof,
+      this.relayToken = false,
+      this.pushKinds = const []});
   @override
   String get type => 'hello';
   @override
-  Map<String, dynamic> fields() => {'code': code, 'deviceName': deviceName, 'pairing': ?pairing};
+  Map<String, dynamic> fields() => {
+        'code': code,
+        'deviceName': deviceName,
+        'pairing': ?pairing,
+        'proof': ?proof,
+        if (relayToken) 'relayToken': true,
+        if (pushKinds.isNotEmpty) 'pushKinds': pushKinds,
+      };
 }
 
 class ListSessions extends ClientMessage {
@@ -169,7 +231,7 @@ class LoadEarlier extends ClientMessage {
 class SendMessage extends ClientMessage {
   final String sessionId;
   final String text;
-  const SendMessage({required this.sessionId, required this.text});
+  const SendMessage({required this.sessionId, required this.text, super.ref});
   @override
   String get type => 'sendMessage';
   @override
@@ -180,7 +242,7 @@ class AnswerPrompt extends ClientMessage {
   final String sessionId;
   final String promptId;
   final PromptAnswer answer;
-  const AnswerPrompt({required this.sessionId, required this.promptId, required this.answer});
+  const AnswerPrompt({required this.sessionId, required this.promptId, required this.answer, super.ref});
   @override
   String get type => 'answerPrompt';
   @override
@@ -189,7 +251,7 @@ class AnswerPrompt extends ClientMessage {
 
 class Interrupt extends ClientMessage {
   final String sessionId;
-  const Interrupt({required this.sessionId});
+  const Interrupt({required this.sessionId, super.ref});
   @override
   String get type => 'interrupt';
   @override
@@ -214,7 +276,7 @@ class KillAll extends ClientMessage {
 class TakeOver extends ClientMessage {
   final String sessionId;
   final bool force;
-  const TakeOver({required this.sessionId, this.force = false});
+  const TakeOver({required this.sessionId, this.force = false, super.ref});
   @override
   String get type => 'takeOver';
   @override
@@ -266,7 +328,7 @@ class RunSelfTest extends ClientMessage {
 class RenameSession extends ClientMessage {
   final String sessionId;
   final String name;
-  const RenameSession({required this.sessionId, required this.name});
+  const RenameSession({required this.sessionId, required this.name, super.ref});
   @override
   String get type => 'renameSession';
   @override
@@ -277,7 +339,7 @@ class RenameSession extends ClientMessage {
 /// conversation (so `claude --resume` no longer lists it). Cannot be undone.
 class DeleteSession extends ClientMessage {
   final String sessionId;
-  const DeleteSession({required this.sessionId});
+  const DeleteSession({required this.sessionId, super.ref});
   @override
   String get type => 'deleteSession';
   @override
@@ -288,7 +350,7 @@ class DeleteSession extends ClientMessage {
 /// (`claude --resume <id>`).
 class ResumeSession extends ClientMessage {
   final String sessionId;
-  const ResumeSession({required this.sessionId});
+  const ResumeSession({required this.sessionId, super.ref});
   @override
   String get type => 'resumeSession';
   @override
@@ -307,7 +369,7 @@ class UsageLimitChoice extends ClientMessage {
   /// it also becomes the machine's account for new sessions.
   final String? accountId;
   final bool makeDefault;
-  const UsageLimitChoice({required this.choice, this.sessionId, this.accountId, this.makeDefault = false});
+  const UsageLimitChoice({required this.choice, this.sessionId, this.accountId, this.makeDefault = false, super.ref});
   @override
   String get type => 'usageLimitChoice';
   @override
@@ -334,7 +396,7 @@ class SyncAccounts extends ClientMessage {
 /// Forget an account (and its token) on this machine.
 class RemoveAccount extends ClientMessage {
   final String accountId;
-  const RemoveAccount({required this.accountId});
+  const RemoveAccount({required this.accountId, super.ref});
   @override
   String get type => 'removeAccount';
   @override
@@ -345,7 +407,7 @@ class RemoveAccount extends ClientMessage {
 /// machine's own login). Running sessions keep theirs.
 class SetActiveAccount extends ClientMessage {
   final String accountId;
-  const SetActiveAccount({required this.accountId});
+  const SetActiveAccount({required this.accountId, super.ref});
   @override
   String get type => 'setActiveAccount';
   @override
@@ -382,7 +444,7 @@ class AccountSignIn extends ClientMessage {
 class SwitchSessionAccount extends ClientMessage {
   final String sessionId;
   final String accountId;
-  const SwitchSessionAccount({required this.sessionId, required this.accountId});
+  const SwitchSessionAccount({required this.sessionId, required this.accountId, super.ref});
   @override
   String get type => 'switchSessionAccount';
   @override
@@ -402,7 +464,7 @@ class ListTasks extends ClientMessage {
 /// session, the report). A task copied from another machine is a create here.
 class SaveTask extends ClientMessage {
   final BoardTask task;
-  const SaveTask({required this.task});
+  const SaveTask({required this.task, super.ref});
   @override
   String get type => 'saveTask';
   @override
@@ -413,7 +475,7 @@ class SaveTask extends ClientMessage {
 class MoveTask extends ClientMessage {
   final String taskId;
   final TaskColumn column;
-  const MoveTask({required this.taskId, required this.column});
+  const MoveTask({required this.taskId, required this.column, super.ref});
   @override
   String get type => 'moveTask';
   @override
@@ -422,7 +484,7 @@ class MoveTask extends ClientMessage {
 
 class DeleteTask extends ClientMessage {
   final String taskId;
-  const DeleteTask({required this.taskId});
+  const DeleteTask({required this.taskId, super.ref});
   @override
   String get type => 'deleteTask';
   @override
@@ -435,7 +497,7 @@ class DeleteTask extends ClientMessage {
 class RunTask extends ClientMessage {
   final String taskId;
   final String? sessionId;
-  const RunTask({required this.taskId, this.sessionId});
+  const RunTask({required this.taskId, this.sessionId, super.ref});
   @override
   String get type => 'runTask';
   @override
@@ -446,7 +508,7 @@ class RunTask extends ClientMessage {
 class TaskNotes extends ClientMessage {
   final String taskId;
   final String notes;
-  const TaskNotes({required this.taskId, required this.notes});
+  const TaskNotes({required this.taskId, required this.notes, super.ref});
   @override
   String get type => 'taskNotes';
   @override
@@ -456,7 +518,7 @@ class TaskNotes extends ClientMessage {
 /// Asks for the git remotes of the machine's known folders (answered with
 /// [GitRemotesMessage]).
 class ListGitRemotes extends ClientMessage {
-  const ListGitRemotes();
+  const ListGitRemotes({super.ref});
   @override
   String get type => 'listGitRemotes';
 }
@@ -484,7 +546,7 @@ class SyncProjects extends ClientMessage {
 /// Asks for the slash commands a session can run (answered with [CommandsMessage]).
 class ListCommands extends ClientMessage {
   final String sessionId;
-  const ListCommands({required this.sessionId});
+  const ListCommands({required this.sessionId, super.ref});
   @override
   String get type => 'listCommands';
   @override
@@ -496,7 +558,7 @@ class ListCommands extends ClientMessage {
 class ListFiles extends ClientMessage {
   final String sessionId;
   final String query;
-  const ListFiles({required this.sessionId, this.query = ''});
+  const ListFiles({required this.sessionId, this.query = '', super.ref});
   @override
   String get type => 'listFiles';
   @override
@@ -507,7 +569,7 @@ class ListFiles extends ClientMessage {
 /// Claude's replies, in every transcript Claude Code kept). Answered with [SearchResults].
 class SearchSessions extends ClientMessage {
   final String query;
-  const SearchSessions({required this.query});
+  const SearchSessions({required this.query, super.ref});
   @override
   String get type => 'searchSessions';
   @override
@@ -519,7 +581,7 @@ class SearchSessions extends ClientMessage {
 class SetSessionModel extends ClientMessage {
   final String sessionId;
   final String? model;
-  const SetSessionModel({required this.sessionId, this.model});
+  const SetSessionModel({required this.sessionId, this.model, super.ref});
   @override
   String get type => 'setSessionModel';
   @override
@@ -706,6 +768,9 @@ class Welcome extends HostMessage {
 
   /// The host takes attachments ([AttachStart]); false from older hosts (no attach button).
   final bool attachments;
+
+  /// The host echoes [ClientMessage.ref] on its answers; false from older hosts.
+  final bool refs;
   const Welcome(
       {required this.machineName,
       required this.os,
@@ -717,7 +782,8 @@ class Welcome extends HostMessage {
       this.lanAddresses = const [],
       this.permission,
       this.boardSync = false,
-      this.attachments = false});
+      this.attachments = false,
+      this.refs = false});
   @override
   String get type => 'welcome';
   @override
@@ -733,6 +799,7 @@ class Welcome extends HostMessage {
         'permission': ?permission,
         if (boardSync) 'boardSync': true,
         if (attachments) 'attachments': true,
+        if (refs) 'refs': true,
       };
 }
 
@@ -894,11 +961,18 @@ class ErrorMessage extends HostMessage {
   /// One of [ErrorCodes].
   final String code;
   final String message;
-  const ErrorMessage({required this.code, required this.message});
+
+  /// The [ClientMessage.ref] of the request this answers; null for errors that answer none,
+  /// and from older hosts.
+  final String? ref;
+  const ErrorMessage({required this.code, required this.message, this.ref});
+
+  /// This error as the answer to the request [ref] (itself when [ref] is null).
+  ErrorMessage withRef(String? ref) => ref == null ? this : ErrorMessage(code: code, message: message, ref: ref);
   @override
   String get type => 'error';
   @override
-  Map<String, dynamic> fields() => {'code': code, 'message': message};
+  Map<String, dynamic> fields() => {'code': code, 'message': message, 'ref': ?ref};
 }
 
 /// One folder in a [DirListing].
@@ -959,11 +1033,14 @@ class SessionActionDone extends HostMessage {
   final String action;
   final String sessionId;
   final String message;
-  const SessionActionDone({required this.action, required this.sessionId, this.message = ''});
+
+  /// The [ClientMessage.ref] of the request this answers (null from older hosts).
+  final String? ref;
+  const SessionActionDone({required this.action, required this.sessionId, this.message = '', this.ref});
   @override
   String get type => 'sessionActionDone';
   @override
-  Map<String, dynamic> fields() => {'action': action, 'sessionId': sessionId, 'message': message};
+  Map<String, dynamic> fields() => {'action': action, 'sessionId': sessionId, 'message': message, 'ref': ?ref};
 }
 
 /// This machine's usage limit now; null [limit]: none (cleared). Sent after `sessions` on
@@ -1355,7 +1432,13 @@ ClientMessage? decodeClient(String frame) {
         return Hello(
             code: _str(j['code']),
             deviceName: _str(j['deviceName']),
-            pairing: j['pairing'] is num ? (j['pairing'] as num).toInt() : null);
+            pairing: j['pairing'] is num ? (j['pairing'] as num).toInt() : null,
+            proof: _strOrNull(j['proof']),
+            relayToken: j['relayToken'] == true,
+            pushKinds: [
+              for (final k in (j['pushKinds'] is List ? j['pushKinds'] as List : const []))
+                if (k is String) k
+            ]);
       case 'listSessions':
         return const ListSessions();
       case 'startSession':
@@ -1371,20 +1454,21 @@ ClientMessage? decodeClient(String frame) {
       case 'loadEarlier':
         return LoadEarlier(sessionId: _str(j['sessionId']), beforeSeq: _int(j['beforeSeq']));
       case 'sendMessage':
-        return SendMessage(sessionId: _str(j['sessionId']), text: _str(j['text']));
+        return SendMessage(sessionId: _str(j['sessionId']), text: _str(j['text']), ref: _ref(j));
       case 'answerPrompt':
         return AnswerPrompt(
             sessionId: _str(j['sessionId']),
             promptId: _str(j['promptId']),
-            answer: PromptAnswer.fromJson(_map(j['answer'])));
+            answer: PromptAnswer.fromJson(_map(j['answer'])),
+            ref: _ref(j));
       case 'interrupt':
-        return Interrupt(sessionId: _str(j['sessionId']));
+        return Interrupt(sessionId: _str(j['sessionId']), ref: _ref(j));
       case 'stopSession':
         return StopSession(sessionId: _str(j['sessionId']));
       case 'killAll':
         return const KillAll();
       case 'takeOver':
-        return TakeOver(sessionId: _str(j['sessionId']), force: j['force'] == true);
+        return TakeOver(sessionId: _str(j['sessionId']), force: j['force'] == true, ref: _ref(j));
       case 'listDir':
         return ListDir(path: _strOrNull(j['path']));
       case 'focus':
@@ -1395,11 +1479,11 @@ ClientMessage? decodeClient(String frame) {
       case 'runSelfTest':
         return const RunSelfTest();
       case 'renameSession':
-        return RenameSession(sessionId: _str(j['sessionId']), name: _str(j['name']));
+        return RenameSession(sessionId: _str(j['sessionId']), name: _str(j['name']), ref: _ref(j));
       case 'deleteSession':
-        return DeleteSession(sessionId: _str(j['sessionId']));
+        return DeleteSession(sessionId: _str(j['sessionId']), ref: _ref(j));
       case 'resumeSession':
-        return ResumeSession(sessionId: _str(j['sessionId']));
+        return ResumeSession(sessionId: _str(j['sessionId']), ref: _ref(j));
       case 'usageLimitChoice':
         final choice = _str(j['choice']);
         final account = _strOrNull(j['accountId']);
@@ -1413,17 +1497,18 @@ ClientMessage? decodeClient(String frame) {
             choice: choice,
             sessionId: sid == null || sid.isEmpty ? null : sid,
             accountId: account == null || account.isEmpty ? null : account,
-            makeDefault: j['makeDefault'] == true);
+            makeDefault: j['makeDefault'] == true,
+            ref: _ref(j));
       case 'syncAccounts':
         return SyncAccounts(accounts: [
           for (final a in (j['accounts'] is List ? j['accounts'] as List : const [])) ?AccountWithToken.tryFromJson(a)
         ]);
       case 'removeAccount':
         final id = _str(j['accountId']);
-        return id.isEmpty ? null : RemoveAccount(accountId: id);
+        return id.isEmpty ? null : RemoveAccount(accountId: id, ref: _ref(j));
       case 'setActiveAccount':
         final id = _str(j['accountId']);
-        return id.isEmpty ? null : SetActiveAccount(accountId: id);
+        return id.isEmpty ? null : SetActiveAccount(accountId: id, ref: _ref(j));
       case 'accountSignIn':
         final flow = _str(j['flowId']);
         final action = _str(j['action']);
@@ -1437,47 +1522,47 @@ ClientMessage? decodeClient(String frame) {
             plan: _strOrNull(j['plan']));
       case 'switchSessionAccount':
         final sid = _str(j['sessionId']), id = _str(j['accountId']);
-        return sid.isEmpty || id.isEmpty ? null : SwitchSessionAccount(sessionId: sid, accountId: id);
+        return sid.isEmpty || id.isEmpty ? null : SwitchSessionAccount(sessionId: sid, accountId: id, ref: _ref(j));
       case 'listTasks':
         return const ListTasks();
       case 'saveTask':
         final t = BoardTask.tryFromJson(j['task']);
-        return t == null ? null : SaveTask(task: t);
+        return t == null ? null : SaveTask(task: t, ref: _ref(j));
       case 'moveTask':
         final id = _str(j['taskId']);
         final col = TaskColumn.values.where((c) => c.name == j['column']).firstOrNull;
-        return id.isEmpty || col == null ? null : MoveTask(taskId: id, column: col);
+        return id.isEmpty || col == null ? null : MoveTask(taskId: id, column: col, ref: _ref(j));
       case 'deleteTask':
         final id = _str(j['taskId']);
-        return id.isEmpty ? null : DeleteTask(taskId: id);
+        return id.isEmpty ? null : DeleteTask(taskId: id, ref: _ref(j));
       case 'runTask':
         final id = _str(j['taskId']);
         final sid = _strOrNull(j['sessionId']);
-        return id.isEmpty ? null : RunTask(taskId: id, sessionId: sid == null || sid.isEmpty ? null : sid);
+        return id.isEmpty ? null : RunTask(taskId: id, sessionId: sid == null || sid.isEmpty ? null : sid, ref: _ref(j));
       case 'taskNotes':
         final id = _str(j['taskId']);
-        return id.isEmpty ? null : TaskNotes(taskId: id, notes: _str(j['notes']));
+        return id.isEmpty ? null : TaskNotes(taskId: id, notes: _str(j['notes']), ref: _ref(j));
       case 'listGitRemotes':
-        return const ListGitRemotes();
+        return ListGitRemotes(ref: _ref(j));
       case 'syncModelTable':
         final t = ModelTable.tryFromJson(j['table']);
         return t == null ? null : SyncModelTable(table: t);
       case 'listCommands':
         final sid = _str(j['sessionId']);
-        return sid.isEmpty ? null : ListCommands(sessionId: sid);
+        return sid.isEmpty ? null : ListCommands(sessionId: sid, ref: _ref(j));
       case 'searchSessions':
         final q = _str(j['query']).trim();
-        return q.isEmpty ? null : SearchSessions(query: q);
+        return q.isEmpty ? null : SearchSessions(query: q, ref: _ref(j));
       case 'listFiles':
         final sid = _str(j['sessionId']);
-        return sid.isEmpty ? null : ListFiles(sessionId: sid, query: _str(j['query']));
+        return sid.isEmpty ? null : ListFiles(sessionId: sid, query: _str(j['query']), ref: _ref(j));
       case 'syncProjects':
         final p = ProjectList.tryFromJson(j['projects']);
         return p == null ? null : SyncProjects(projects: p);
       case 'setSessionModel':
         final sid = _str(j['sessionId']);
         final model = _strOrNull(j['model']);
-        return sid.isEmpty ? null : SetSessionModel(sessionId: sid, model: model == null || model.isEmpty ? null : model);
+        return sid.isEmpty ? null : SetSessionModel(sessionId: sid, model: model == null || model.isEmpty ? null : model, ref: _ref(j));
       case 'listDevices':
         return const ListDevices();
       case 'decideDevice':
@@ -1551,7 +1636,8 @@ HostMessage? decodeHost(String frame) {
             ],
             permission: _strOrNull(j['permission']),
             boardSync: j['boardSync'] == true,
-            attachments: j['attachments'] == true);
+            attachments: j['attachments'] == true,
+            refs: j['refs'] == true);
       case 'compatibility':
         return CompatibilityMessage(compatibility: Compatibility.fromJson(_map(j['compatibility'])));
       case 'sessions':
@@ -1586,7 +1672,7 @@ HostMessage? decodeHost(String frame) {
       case 'usage':
         return UsageMessage(usage: UsageSnapshot.fromJson(_map(j['usage'])));
       case 'error':
-        return ErrorMessage(code: _str(j['code']), message: _str(j['message']));
+        return ErrorMessage(code: _str(j['code']), message: _str(j['message']), ref: _ref(j));
       case 'dirListing':
         return DirListing(
           path: _str(j['path']),
@@ -1603,7 +1689,8 @@ HostMessage? decodeHost(String frame) {
         final action = _str(j['action']);
         return action.isEmpty
             ? null
-            : SessionActionDone(action: action, sessionId: _str(j['sessionId']), message: _str(j['message']));
+            : SessionActionDone(
+                action: action, sessionId: _str(j['sessionId']), message: _str(j['message']), ref: _ref(j));
       case 'usageLimit':
         return UsageLimitMessage(limit: j['limit'] is Map ? UsageLimit.fromJson(_map(j['limit'])) : null);
       case 'resumeReport':

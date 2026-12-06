@@ -114,4 +114,17 @@ void main() {
     expect(p.prompt.promptId, 'r9');
     expect(p.prompt.suggestions, isEmpty);
   });
+
+  test('a_withdrawn_request_names_the_request', () {
+    // The Agent SDK's shape: {type: control_cancel_request, request_id}.
+    final p = parseClaudeLine(jsonEncode({'type': 'control_cancel_request', 'request_id': 'r9'}));
+    expect((p as ParsedPromptCancelled).requestId, 'r9');
+    // Defensively: the id inside `request`, or none at all (nothing to close).
+    final nested = parseClaudeLine(jsonEncode({
+      'type': 'control_cancel_request',
+      'request': {'request_id': 'r10'}
+    }));
+    expect((nested as ParsedPromptCancelled).requestId, 'r10');
+    expect(parseClaudeLine(jsonEncode({'type': 'control_cancel_request'})), isA<ParsedSkip>());
+  });
 }

@@ -5,7 +5,8 @@ import 'dart:typed_data';
 
 import 'package:flutter/widgets.dart';
 import 'package:flutter_markdown/flutter_markdown.dart';
-import 'package:material_ui/material_ui.dart' show Icons;
+import 'package:markdown/markdown.dart' as md;
+import 'package:material_ui/material_ui.dart' show Icons, Scrollbar;
 import 'package:perch_protocol/perch_protocol.dart';
 
 import '../time_format.dart';
@@ -101,6 +102,112 @@ MarkdownStyleSheet glassMarkdown({required TextStyle body, TextStyle? heading}) 
 /// Claude's reply text.
 final assistantMarkdown = glassMarkdown(body: gSerif(17.5, height: 1.55));
 
+/// Something wide, scrolled sideways by touch, that Android does not see as a scrollable
+/// view: the semantics get the text as one label and no scroll actions. Android's
+/// scrolling screenshot looks for scrollable views; a sideways one inside the conversation
+/// must not compete with the conversation itself. TalkBack still reads the whole text.
+class SideScroll extends StatefulWidget {
+  /// What TalkBack reads (the whole text, also the part scrolled out of sight).
+  final String label;
+  final EdgeInsetsGeometry? padding;
+  final Widget child;
+  const SideScroll({super.key, required this.label, this.padding, required this.child});
+  @override
+  State<SideScroll> createState() => _SideScrollState();
+}
+
+class _SideScrollState extends State<SideScroll> {
+  final _controller = ScrollController();
+
+  @override
+  void dispose() {
+    _controller.dispose();
+    super.dispose();
+  }
+
+  @override
+  Widget build(BuildContext context) => Semantics(
+        container: true,
+        label: widget.label,
+        child: ExcludeSemantics(
+          child: Scrollbar(
+            controller: _controller,
+            child: SingleChildScrollView(
+              controller: _controller,
+              scrollDirection: Axis.horizontal,
+              padding: widget.padding,
+              child: widget.child,
+            ),
+          ),
+        ),
+      );
+}
+
+/// A fenced code block as flutter_markdown draws it (code style, padding, sideways scroll),
+/// with the scroll hidden from semantics ([SideScroll]).
+class _CodeBlockBuilder extends MarkdownElementBuilder {
+  final MarkdownStyleSheet sheet;
+  _CodeBlockBuilder(this.sheet);
+
+  @override
+  Widget? visitText(md.Text text, TextStyle? preferredStyle) {
+    final code = text.text.replaceAll(RegExp(r'\n$'), '');
+    return SideScroll(
+      label: code,
+      padding: sheet.codeblockPadding,
+      child: Text.rich(TextSpan(style: sheet.code, text: code)),
+    );
+  }
+}
+
+/// The text of markdown [data] as read aloud: one line per block, table cells separated by
+/// commas, no markup.
+String markdownPlainText(String data) {
+  final nodes = md.Document(extensionSet: md.ExtensionSet.gitHubFlavored, encodeHtml: false).parse(data);
+  const blocks = {
+    'p', 'h1', 'h2', 'h3', 'h4', 'h5', 'h6', 'li', 'pre', 'blockquote', 'ul', 'ol', //
+    'table', 'thead', 'tbody', 'tr', 'hr',
+  };
+  final out = StringBuffer();
+  void walk(md.Node n) {
+    if (n is md.Text) {
+      out.write(n.text);
+    } else if (n is md.Element) {
+      final children = n.children ?? const <md.Node>[];
+      for (var i = 0; i < children.length; i++) {
+        final c = children[i];
+        if (i > 0 && c is md.Element && (c.tag == 'td' || c.tag == 'th')) out.write(', ');
+        walk(c);
+      }
+      if (blocks.contains(n.tag)) out.write('\n');
+    }
+  }
+
+  nodes.forEach(walk);
+  return out.toString().replaceAll(RegExp(r'\n{2,}'), '\n').trim();
+}
+
+/// Markdown as the app shows it, with code blocks that scroll sideways without being
+/// scrollable views to Android ([SideScroll]).
+///
+/// A message with a table is one semantics node labelled with its text: Flutter's table
+/// semantics (rows and cells made by `RenderTable`) are neither clipped to the screen nor
+/// hidden when they scroll out of it, so Android's accessibility tree listed rows outside
+/// the screen and outside the conversation as visible, and Samsung's scrolling screenshot
+/// refused the screen ("scroll capture is not available") while a table was in view.
+class GlassMarkdownBody extends StatelessWidget {
+  final String data;
+  final MarkdownStyleSheet styleSheet;
+  const GlassMarkdownBody({super.key, required this.data, required this.styleSheet});
+
+  @override
+  Widget build(BuildContext context) {
+    final body = MarkdownBody(data: data, styleSheet: styleSheet, builders: {'pre': _CodeBlockBuilder(styleSheet)});
+    if (!hasMarkdownTable(data)) return body;
+    return Semantics(container: true, label: markdownPlainText(data), child: ExcludeSemantics(child: body));
+  }
+}
+
 /// Renders one conversation event.
 class EventView extends StatelessWidget {
   final ConversationEvent event;
@@ -137,7 +244,7 @@ class EventView extends StatelessWidget {
                 ]),
         );
       case AssistantText(:final text):
-        return MarkdownBody(data: text, styleSheet: assistantMarkdown);
+        return GlassMarkdownBody(data: text, styleSheet: assistantMarkdown);
       case ToolCall():
         return ToolCallView(call: e, result: result);
       case ToolResult():
@@ -343,7 +450,7 @@ class _CommandOutputViewState extends State<CommandOutputView> {
     final text = folded ? lines.take(widget.foldAt).join('\n') : o.text;
     final color = o.isError ? G.glow : G.text;
     final Widget body = hasMarkdownTable(text)
-        ? MarkdownBody(
+        ? GlassMarkdownBody(
             data: text,
             styleSheet: glassMarkdown(body: gMono(12.5, color: color)).copyWith(
               tableHead: gMono(12, color: color).copyWith(fontWeight: FontWeight.w700),
@@ -352,9 +459,9 @@ class _CommandOutputViewState extends State<CommandOutputView> {
         : laidOut(text)
             // Laid out in columns (the /context grid and its legend): kept as is, scrolled
             // sideways rather than wrapped.
-            ? SingleChildScrollView(
+            ? SideScroll(
                 key: const ValueKey('command-output-wide'),
-                scrollDirection: Axis.horizontal,
+                label: text,
                 child: Text(text, style: gMono(11.5, color: color), softWrap: false))
             : Text(text, style: gMono(12.5, color: color));
     return Container(

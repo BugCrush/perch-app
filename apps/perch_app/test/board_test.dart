@@ -699,6 +699,58 @@ void main() {
       await answer(tester, host, [t.copyWith(column: TaskColumn.done, updatedAtMs: 4)]);
     });
 
+    testWidgets('notes that could not be sent come back in the sheet', (tester) async {
+      final t = task('a', 'Make notes', column: TaskColumn.review, sessionId: 's1', report: report);
+      final (c, host) = await online(tester, [t], sessions: [summary('s1', name: 'Make notes')]);
+      tallPhone(tester);
+      await tester.pumpWidget(glassApp(TaskDetailScreen(taskId: 'a', all: [c], store: store)));
+      await tester.pumpAndSettle();
+      await tester.tap(find.byKey(const ValueKey('detail-notes')));
+      await tester.pumpAndSettle();
+      await tester.enterText(field('Notes'), 'Add a second line');
+      await tester.tap(button('Send').last);
+      await tester.pump();
+      await sentBy<TaskNotes>(tester, host);
+      host.send(const ErrorMessage(code: ErrorCodes.sessionBusy, message: 'The session is busy'));
+      await tester.runAsync(() => pump(50));
+      await tester.pumpAndSettle();
+      expect(find.text('Not sent: The session is busy'), findsOneWidget);
+      expect(tester.widget<TextField>(field('Notes')).controller!.text, 'Add a second line');
+      await tester.tap(button('Send').last);
+      await tester.pump();
+      await tester.runAsync(() => eventually(() => host.messages.whereType<TaskNotes>().length == 2));
+      await answer(tester, host, [t.copyWith(column: TaskColumn.inProgress, sentAtMs: 99, clearReport: true, updatedAtMs: 2)]);
+      expect(find.byKey(const ValueKey('task-notes')), findsNothing);
+    });
+
+    testWidgets('notes the machine took after all (its answer came late) are not offered again', (tester) async {
+      final t = task('a', 'Make notes', column: TaskColumn.review, sessionId: 's1', report: report);
+      final (c, host) = await online(tester, [t], sessions: [summary('s1', name: 'Make notes')]);
+      tallPhone(tester);
+      c.actionTimeout = const Duration(milliseconds: 200);
+      await tester.pumpWidget(glassApp(TaskDetailScreen(taskId: 'a', all: [c], store: store)));
+      await tester.pumpAndSettle();
+      await tester.tap(find.byKey(const ValueKey('detail-notes')));
+      await tester.pumpAndSettle();
+      await tester.enterText(field('Notes'), 'Add a second line');
+      await tester.tap(button('Send').last);
+      await tester.pump();
+      await sentBy<TaskNotes>(tester, host);
+      // The machine took them, but its tasks say so only after the wait ran out: the sheet
+      // came back, and goes by itself when they do.
+      for (var i = 0; i < 20 && find.textContaining('Not sent').evaluate().isEmpty; i++) {
+        await tester.runAsync(() => pump(50));
+        await tester.pump(const Duration(milliseconds: 100));
+      }
+      await tester.pumpAndSettle();
+      expect(find.text('Not sent: The machine did not answer. Try again.'), findsOneWidget);
+      host.send(TasksMessage(tasks: [t.copyWith(column: TaskColumn.inProgress, sentAtMs: 99, clearReport: true, updatedAtMs: 2)]));
+      await tester.runAsync(() => pump(50));
+      await tester.pumpAndSettle();
+      expect(find.byKey(const ValueKey('task-notes')), findsNothing);
+      expect(host.messages.whereType<TaskNotes>(), hasLength(1));
+    });
+
     testWidgets('sections in order: Description, Acceptance criteria (ticked), Completion report', (tester) async {
       final t = task('a', 'Add a footer', column: TaskColumn.review, sessionId: 's1').copyWith(
           projectId: 'p',

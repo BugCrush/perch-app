@@ -157,6 +157,23 @@ void main() {
       console.currentScreen = screen('question_single.txt');
       await expectLater(manager.rename(cid, 'X'), throwsA(isA<StateError>()));
       expect(console.calls, isEmpty);
+      // Mid-turn: the input box shows (type-ahead) but Claude is working.
+      final rule = '─' * 80;
+      console.currentScreen = '● Working\n$rule\n❯\n$rule\n  esc to interrupt\n';
+      await expectLater(manager.rename(cid, 'X'), throwsA(isA<StateError>()));
+      expect(console.calls, isEmpty);
+    });
+
+    test('rename brings the session forward before reading its screen (Warp)', () async {
+      transcript(cid);
+      external.entries = [external.entry(pid: 4242, sessionId: cid, cwd: work.path)];
+      await manager.list();
+      final order = <String>[];
+      console
+        ..onBringForward = (() => order.add('forward'))
+        ..onScreen = ((n) async => order.add('screen'));
+      await manager.rename(cid, 'Login fix');
+      expect(order.take(2), ['forward', 'screen']);
     });
 
     test('a running session in a terminal Perch cannot type into is refused with how to do it', () async {

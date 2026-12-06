@@ -11,6 +11,7 @@ import 'board_logic.dart' show agoLabel;
 import 'glass/mosaic.dart';
 import 'glass/widgets.dart';
 import 'labels.dart';
+import 'app_lock.dart' show confirmWithScreenLock;
 
 Future<void> openDevices(BuildContext context, HostConnection connection) {
   connection.listDevices();
@@ -214,7 +215,13 @@ class _DeviceRow extends StatelessWidget {
                         'on $machine, and gets no more notifications from it. To come back it must ask to pair again, '
                         'and be allowed at the machine.',
                     yes: 'Remove device');
-                if (ok) c.removeDevice(d.id);
+                if (!ok || !context.mounted) return;
+                // Only a passed screen lock removes it (the owner's choice).
+                if (!await confirmWithScreenLock(
+                    context, d.thisDevice ? 'Remove this phone from $machine' : 'Remove $name from $machine')) {
+                  return;
+                }
+                c.removeDevice(d.id);
               }),
         ]),
       ]),

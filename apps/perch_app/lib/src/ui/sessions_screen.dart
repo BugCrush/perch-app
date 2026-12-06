@@ -20,6 +20,7 @@ import 'new_session_sheet.dart';
 import 'session_row.dart';
 import 'usage_limit_card.dart';
 import 'glass/click.dart';
+import 'machine_screens.dart';
 
 class SessionsScreen extends StatefulWidget {
   final HostConnection connection;
@@ -51,10 +52,20 @@ class _SessionsScreenState extends State<SessionsScreen> {
   String get machineId => connection.machine.id;
   SessionPrefs get prefs => _prefs!;
 
+  /// This screen's route (it closes when its machine is removed or paired again).
+  Route<dynamic>? _route;
+
   @override
   void didChangeDependencies() {
     super.didChangeDependencies();
     _prefs ??= widget.prefs ?? prefsOf(context);
+    _route = MachineScreens.bind(context, connection);
+  }
+
+  @override
+  void dispose() {
+    MachineScreens.unbind(_route);
+    super.dispose();
   }
 
   /// Hidden sessions that run again are shown again (and no longer hidden).
