@@ -1518,6 +1518,22 @@ class SessionManager implements PushSource {
     return work;
   }
 
+  // The work sent to another isolate is made here, from plain values only: a closure made
+  // inside an instance method shares its context with that method's other closures (the
+  // refresh timer's holds the manager), and Isolate.run then refuses it as unsendable
+  // (1.2.0 on the Mac: the index was never written, the error swallowed).
+  static TranscriptSearch Function() _searchWork(
+          String dir, String q, String? idx, Duration? budget, bool save) =>
+      () => searchTranscripts(
+          configDir: dir,
+          query: q,
+          indexDir: idx,
+          save: save,
+          budget: budget ?? const Duration(seconds: 4));
+
+  static void Function() _indexUpdate(String dir, String idx) =>
+      () => updateSearchIndex(configDir: dir, indexDir: idx);
+
   /// Builds the search index in the background (the host calls it once at start, so the
   /// first search is quick); a build already in flight is reused. Errors are ignored.
   Future<void> warmSearchIndex() async {
@@ -1527,7 +1543,7 @@ class SessionManager implements PushSource {
     if (busy != null) return busy;
     final dir = _configDir ?? claudeConfigDir();
     try {
-      await _writingIndex(runIndexWork(() => updateSearchIndex(configDir: dir, indexDir: idx)));
+      await _writingIndex(runIndexWork(_indexUpdate(dir, idx)));
     } catch (_) {}
     if (_disposed) return;
     _refreshOlder();
@@ -1543,7 +1559,7 @@ class SessionManager implements PushSource {
     final idx = searchIndexDir;
     TranscriptSearch found;
     if (idx == null) {
-      found = await runIndexWork(() => searchTranscripts(configDir: dir, query: q));
+      found = await runIndexWork(_searchWork(dir, q, null, null, true));
     } else {
       // Wait for an update of the index in flight (up to half the budget), then update it
       // while searching; still busy, search it without writing (in the rest of the budget).
@@ -1560,10 +1576,9 @@ class SessionManager implements PushSource {
       if (left.isNegative) left = Duration.zero;
       if (_indexWriter == null) {
         found = await _writingIndex(
-            runIndexWork(() => searchTranscripts(configDir: dir, query: q, indexDir: idx, budget: left)));
+            runIndexWork(_searchWork(dir, q, idx, left, true)));
       } else {
-        found = await runIndexWork(
-            () => searchTranscripts(configDir: dir, query: q, indexDir: idx, budget: left, save: false));
+        found = await runIndexWork(_searchWork(dir, q, idx, left, false));
       }
     }
     final listed = _listedByClaudeId();
@@ -1726,12 +1741,24 @@ class SessionManager implements PushSource {
   /// an input box that is not empty ([CannotType]), as far as the screen can tell.
   Future<void> send(String sessionId, String text, {bool automatic = false}) async {
     _sending++;
+    // Messages to one session go out in the order they came: each looks for its terminal
+    // (and waits for a take-over) before the typing lock, and a quicker look let a second
+    // message overtake the first (Mac, Terminal.app, 2.1.337).
+    final before = _sendOrder[sessionId];
+    final mine = Completer<void>();
+    _sendOrder[sessionId] = mine.future;
     try {
+      if (before != null) await before;
       await _send(sessionId, text, automatic: automatic);
     } finally {
       _sending--;
+      mine.complete();
+      if (identical(_sendOrder[sessionId], mine.future)) _sendOrder.remove(sessionId);
     }
   }
+
+  /// The last message queued per session (see [send]); completes once it is done.
+  final Map<String, Future<void>> _sendOrder = {};
 
   /// The text last seen in a session's input box by a check for Perch's own text, and since
   /// when it has stayed the same (screens without colours), by process id.

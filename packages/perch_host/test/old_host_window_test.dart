@@ -73,17 +73,15 @@ void main() {
 
   group('the decision', () {
     final rec = OldHostWindow(pid: 4242, tty: '/dev/ttys004', at: now);
-    String? veto({OldHostWindow? r, DateTime? at, bool oldAlive = false, String? ownTty = '/dev/ttys009'}) =>
-        leftoverWindowVeto(r ?? rec, now: at ?? now.add(const Duration(minutes: 2)), oldAlive: oldAlive, ownTty: ownTty);
+    String? veto({OldHostWindow? r, DateTime? at, bool oldAlive = false}) =>
+        leftoverWindowVeto(r ?? rec, now: at ?? now.add(const Duration(minutes: 2)), oldAlive: oldAlive);
 
     test('every condition must hold', () {
       expect(veto(), isNull);
-      expect(leftoverWindowVeto(null, now: now, oldAlive: false, ownTty: '/dev/ttys009'), isNotNull);
+      expect(leftoverWindowVeto(null, now: now, oldAlive: false), isNotNull);
       expect(veto(at: now.add(const Duration(minutes: 31))), contains('too old'));
       expect(veto(at: now.subtract(const Duration(minutes: 1))), contains('too old'), reason: 'from the future');
       expect(veto(oldAlive: true), contains('still runs'));
-      expect(veto(ownTty: '/dev/ttys004'), contains('own window'), reason: 'a host that switched in the same window');
-      expect(veto(ownTty: null), isNotNull);
     });
   });
 
@@ -100,6 +98,18 @@ void main() {
       expect(run.sublist(1), ['-e', closeFinishedWindowScript, '/dev/ttys004', 'Perch host']);
       expect(record().existsSync(), isFalse);
       expect(await close(), isNull, reason: 'once only');
+    });
+
+    test('a new window on the same terminal as the old one does not stop it', () async {
+      // Mac, real 1.1.0 -> 1.2.0: the old window's shell ended, macOS gave its terminal
+      // (/dev/ttys016) to the new host's window, and the new host took the leftover for its
+      // own window and left it open. The AppleScript tells them apart: only a window that is
+      // not busy and runs no process is closed, which the host's own window never is.
+      processes(ownTty: 'ttys004');
+      write(OldHostWindow(pid: 4242, tty: '/dev/ttys004', at: now));
+      expect(await close(), contains('Closed'));
+      expect(runner.osascripts.single.sublist(1), ['-e', closeFinishedWindowScript, '/dev/ttys004', 'Perch host']);
+      expect(closeFinishedWindowScript, contains('(busy of t is false) and ((count of (processes of t)) is 0)'));
     });
 
     test('tries a few times while the old window still finishes, then gives up', () async {
@@ -138,10 +148,6 @@ void main() {
       processes(oldAlive: true);
       write(OldHostWindow(pid: 4242, tty: '/dev/ttys004', at: now));
       expect(await close(), contains('still runs'));
-
-      processes(ownTty: 'ttys004');
-      write(OldHostWindow(pid: 4242, tty: '/dev/ttys004', at: now));
-      expect(await close(), contains('own window'));
 
       processes();
       write(OldHostWindow(pid: 4242, tty: '/dev/ttys004', at: now.subtract(const Duration(hours: 1))));

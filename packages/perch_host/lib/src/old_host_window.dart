@@ -5,9 +5,8 @@
 // step is new code even when the running host is old, so it records the old host's pid and
 // terminal (tty) before it asks that host to switch (`<state>/old-host-window.json`). The
 // new host, started by autostart's launcher, closes that window only when everything says
-// it is the leftover: the record is recent, the old host is gone, the terminal is not the
-// new host's own, and in one AppleScript run the window's selected tab is on that terminal,
-// is not busy, runs no process, and the window's name carries the autostart title. The
+// it is the leftover: the record is recent, the old host is gone, and in one AppleScript
+// run the window's selected tab is on that terminal, is not busy, runs no process, and the window's name carries the autostart title. The
 // record is deleted either way.
 import 'dart:convert';
 import 'dart:io';
@@ -91,14 +90,15 @@ Future<bool> recordOldHostWindow(String stateDir, int port,
 
 /// Why the window of [rec] must be left alone, or null when the new host may try to close
 /// it (the AppleScript then checks the window itself).
-String? leftoverWindowVeto(OldHostWindow? rec,
-    {required DateTime now, required bool oldAlive, required String? ownTty}) {
+String? leftoverWindowVeto(OldHostWindow? rec, {required DateTime now, required bool oldAlive}) {
   if (rec == null) return 'no record';
   final age = now.difference(rec.at);
   if (age.isNegative || age > oldHostWindowMaxAge) return 'the record is too old';
   if (oldAlive) return 'the old host still runs';
-  if (ownTty == null) return 'this host\'s terminal is unknown';
-  if (ownTty == rec.tty) return 'it is this host\'s own window';
+  // Not compared with this host's own terminal: macOS gives a finished window's terminal to
+  // the next window, so the new host's window often has the old one's tty (1.1.0 -> 1.2.0
+  // left the old window open). The AppleScript tells them apart: it closes only a window
+  // that is not busy and runs no process, which this host's own never is.
   return null;
 }
 
@@ -162,8 +162,7 @@ Future<String?> closeOldHostWindow(
   if (title.trim().isEmpty) return 'Old host window left alone: no autostart title';
   final veto = leftoverWindowVeto(rec,
       now: (clock ?? DateTime.now)(),
-      oldAlive: rec == null ? false : await processAlive(rec.pid, run: run),
-      ownTty: rec == null ? null : await terminalOf(ownPid, run: run));
+      oldAlive: rec == null ? false : await processAlive(rec.pid, run: run));
   if (veto != null) return 'Old host window left alone: $veto.';
   // The old launcher's shell may end a moment after the old host did: a few tries.
   for (var i = 0; i < attempts; i++) {

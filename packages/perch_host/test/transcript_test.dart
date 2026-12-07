@@ -19,6 +19,28 @@ void main() {
     expect(events.every((e) => e.parentToolUseId == null), isTrue);
   });
 
+  test('a long paste is shown without Claude Code\'s paste markers', () {
+    // Claude Code 2.1.337 (Mac) wrote a 10,000-character phone message as
+    // "\n\n<pasted_content id="7305">\n…\n</pasted_content id="7305">\n": the phone showed the tags.
+    String user(Object content) => jsonEncode({
+          'type': 'user',
+          'timestamp': '2026-12-07T10:00:00.000Z',
+          'message': {'role': 'user', 'content': content},
+        });
+    String text(TranscriptLine l) => ((l as TranscriptEvents).events.single as UserMessage).text;
+    expect(text(parseTranscriptLine(user('\n\n<pasted_content id="7305">\nline one\nline two\n</pasted_content id="7305">\n'))),
+        'line one\nline two');
+    // Typed words around a paste stay.
+    expect(
+        text(parseTranscriptLine(user([
+          {'type': 'text', 'text': 'Look at this:\n\n<pasted_content id="12">\na\nb\n</pasted_content id="12">\nThanks'}
+        ]))),
+        'Look at this:\n\na\nb\nThanks');
+    // Not a matching pair: left as written.
+    const odd = 'see <pasted_content id="1">\nx\n</pasted_content id="2">';
+    expect(text(parseTranscriptLine(user(odd))), odd);
+  });
+
   test('skips_reminders_and_bookkeeping', () {
     final reminder = jsonEncode({
       'type': 'user',

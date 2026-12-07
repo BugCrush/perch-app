@@ -183,6 +183,17 @@ UsageWindow? _window(Object? w) {
 /// Maps a message's `content` (string or list of blocks) to events. Shared by the
 /// stream parser and the transcript reader.
 ///
+final _paste = RegExp(r'<pasted_content id="([^"]*)">\n?([\s\S]*?)\n?</pasted_content id="\1">\n?');
+
+/// [text] without Claude Code's markers around a long paste (2.1.337:
+/// `<pasted_content id="N">` … `</pasted_content id="N">`, only matching pairs): the owner's
+/// message as sent, not as Claude Code stores it.
+String unwrapPastes(String text) {
+  if (!text.contains('<pasted_content id="')) return text;
+  final out = text.replaceAllMapped(_paste, (m) => '${m[2]}\n');
+  return out == text ? text : out.trim();
+}
+
 /// A plain user text (string content or `text` block) becomes a [UserMessage] only
 /// when it comes from a subagent ([parent] set) or [includeTopLevelUserText] is true:
 /// in structured mode the host records the user's own messages itself.
@@ -194,7 +205,7 @@ List<ConversationEvent> contentToEvents(String type, Object? content, String? pa
     if (type == 'assistant') {
       if (content.isNotEmpty) out.add(AssistantText(content, parentToolUseId: parent));
     } else if (userTextAllowed) {
-      out.add(UserMessage(content, parentToolUseId: parent));
+      out.add(UserMessage(parent == null ? unwrapPastes(content) : content, parentToolUseId: parent));
     }
     return out;
   }
@@ -207,7 +218,7 @@ List<ConversationEvent> contentToEvents(String type, Object? content, String? pa
         if (type == 'assistant') {
           if (text.isNotEmpty) out.add(AssistantText(text, parentToolUseId: parent));
         } else if (userTextAllowed) {
-          out.add(UserMessage(text, parentToolUseId: parent));
+          out.add(UserMessage(parent == null ? unwrapPastes(text) : text, parentToolUseId: parent));
         }
       case 'tool_use':
         if (type != 'assistant') break;

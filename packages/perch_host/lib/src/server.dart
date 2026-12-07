@@ -34,7 +34,7 @@ import 'slash_commands.dart';
 import 'task_board.dart';
 import 'terminal_prompts.dart';
 
-const hostVersion = '1.2.0';
+const hostVersion = '1.2.1';
 
 /// Told to a phase 1 app (plaintext pairing code) before closing.
 const pairAgainMessage = 'This Perch host was updated. Remove this machine and pair again by scanning its QR code.';

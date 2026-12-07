@@ -1,6 +1,7 @@
 import 'dart:io';
 
 import 'package:perch_host/src/dialog_screen.dart';
+import 'package:perch_host/src/terminal_prompts.dart';
 import 'package:test/test.dart';
 
 String screen(String name) =>
@@ -81,6 +82,13 @@ void main() {
     expect(parseDialogOptions(s).map((o) => o.number), [1, 2, 3, 4]);
     expect(parseDialogOptions(s).last.label, 'No');
     expect(screenDrift(s), isNull);
+    // REAL, 2.1.337 Terminal.app (folder replaced): the same shape on the Mac.
+    final mac = screen('permission_bash_2_1_337_mac.txt');
+    expect(detectDialog(mac), DialogKind.permission);
+    expect(parseDialogOptions(mac).map((o) => o.number), [1, 2, 3, 4]);
+    expect(parseDialogOptions(mac).last.label, 'No');
+    expect(alwaysOptionOn(mac), 'Yes, and always allow access to /Users/me/projects/example from this project');
+    expect(screenDrift(mac), isNull);
   });
 
   test('permission_options_and_kind', () {
@@ -125,6 +133,18 @@ void main() {
     expect(s, contains('This folder configures hooks'));
     final o = parseDialogOptions(s);
     expect(o.map((x) => x.label), ['No, exit', 'Yes, I trust this folder']);
+    expect(o.map((x) => x.selected), [true, false]);
+    expect(detectDialog(s), DialogKind.trust);
+    expect(screenDrift(s), isNull);
+  });
+
+  test('real_2_1_337_trust_dialog_for_a_folder_inside_a_repository_is_a_trust_card', () {
+    // REAL, 2.1.337 Terminal.app (paths replaced): a folder inside a repository asks to
+    // trust the whole repository.
+    final s = screen('trust_in_repository_2_1_337_mac.txt');
+    expect(s, contains('Saying yes trusts that whole repository'));
+    final o = parseDialogOptions(s);
+    expect(o.map((x) => x.label), ['No, exit', 'Yes, I trust this folder and its repository']);
     expect(o.map((x) => x.selected), [true, false]);
     expect(detectDialog(s), DialogKind.trust);
     expect(screenDrift(s), isNull);
@@ -259,6 +279,14 @@ void main() {
     expect(isPromptReady(s), isTrue);
     expect(checkPasted(s, msg), PastedCheck.ok);
     expect(inputBoxText(s), msg);
+    // REAL, 2.1.337 Terminal.app: the Mac's wording ("ctrl+g to edit in Vim"), on the mode line.
+    final mac = screen('idle_box_list_ctrl_g_2_1_337_mac.txt');
+    const macMsg = 'Reply OK. Notes:\n1. first item\n2. second item';
+    expect(parseDialogOptions(mac), isEmpty);
+    expect(showsDialog(mac), isFalse);
+    expect(isPromptReady(mac), isTrue);
+    expect(checkPasted(mac, macMsg), PastedCheck.ok);
+    expect(inputBoxText(mac), macMsg);
     // A real dialog with that footer (no input box above it) is still one.
     final rule = '─' * 80;
     expect(showsDialog('● Plan ready.\n$rule\n Would you like to proceed?\n ❯ 1. Yes\n   2. No\n ctrl+g to edit in Notepad\n'),

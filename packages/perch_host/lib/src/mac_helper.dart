@@ -200,9 +200,9 @@ class MacHelper {
   /// time limit). Control characters always go one per event.
   final int textChunk;
 
-  /// The same for Warp (the `send` command): one character (grapheme cluster) per event
-  /// until chunks of [textChunk] are checked live in Warp; they were only ever checked in
-  /// Terminal.app. Set to 20 once a live check shows Warp takes them whole.
+  /// The same for Warp (the `send` command): 20 since the live check of 2026-12-07 (Warp,
+  /// Claude Code 2.1.337: accents, emoji, a combining accent, numbered lists and messages of
+  /// up to 10,000 characters arrived exactly); one per event before.
   final int warpTextChunk;
 
   MacHelper(
@@ -211,7 +211,7 @@ class MacHelper {
       MacRunner? run,
       HelperRunner? timedRun,
       this.textChunk = 20,
-      this.warpTextChunk = 1})
+      this.warpTextChunk = 20})
       : prebuiltDirs = prebuiltDirs ?? [File(Platform.resolvedExecutable).parent.path],
         _run = run ?? runProcess,
         _timedRun = timedRun ?? (run != null ? ((e, a, t) => run(e, a)) : ((e, a, t) => runProcess(e, a, timeout: t)));

@@ -73,6 +73,16 @@ void main() {
       expect(typer.actions.sublist(firstDone, secondType), contains('screen'));
     });
 
+    test('two messages at once are typed in the order they came, however long each check takes', () async {
+      // Mac, 2.1.337: two phone messages sent at once into one Terminal.app session were
+      // submitted in reverse order (each looked for its terminal before taking the lock).
+      typer.typeDelay = const Duration(milliseconds: 10);
+      typer.onCanOperate = (n) => Future<void>.delayed(Duration(milliseconds: n == 1 ? 80 : 0));
+      await manager.list();
+      await Future.wait([manager.send(sid, 'first'), manager.send(sid, 'second')]);
+      expect([for (final c in typer.calls) c.text], ['first', 'second']);
+    });
+
     test('Stop waits for a message being typed', () async {
       typer.typeDelay = const Duration(milliseconds: 30);
       await manager.list();

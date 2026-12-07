@@ -119,6 +119,25 @@ void main() {
     expect((await indexed.list()).where((s) => s.id == older), isEmpty);
   });
 
+  test('the index is built in another isolate as the host does it (the work is sendable)', () async {
+    // 1.2.0 on the Mac: the closure sent to Isolate.run shared its context with the refresh
+    // timer's closure, which holds the manager: "object is unsendable", swallowed, and the
+    // index (and Not running's older conversations) never written.
+    transcript(old, [user('why does the cache miss'), claude('The cache key ignored the locale.')]);
+    final indexDir = '${tmp.path}${sep}index';
+    final indexed = SessionManager(
+        launcher: fakeLauncher(), external: external, claudeConfigDir: config, searchIndexDir: indexDir);
+    addTearDown(indexed.dispose);
+    await indexed.warmSearchIndex();
+    expect(Directory(indexDir).existsSync() && Directory(indexDir).listSync().isNotEmpty, isTrue,
+        reason: 'the index was written by the real isolate');
+    final stopped = [for (final s in await indexed.list()) if (s.state == SessionState.stopped) s.id];
+    expect(stopped, [old]);
+    // A search through the real isolate too.
+    final r = await indexed.search('cache');
+    expect(r.hits.first.sessionId, old);
+  });
+
   group('index updates run one at a time', () {
     late SessionManager indexed;
     var running = 0;

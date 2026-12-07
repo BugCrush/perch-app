@@ -555,7 +555,10 @@ void main() {
       expect(calls.single.$2, MacHelper.postTimeout([TextStep('x' * 4000)]));
     });
 
-    test('warp_gets_one_character_per_key_event_until_chunks_are_checked_there', () async {
+    test('warp_gets_20_units_per_key_event_as_checked_live', () async {
+      // Checked live on 2026-12-07 (Warp, Claude Code 2.1.337): accents, emoji with skin
+      // tones and flags, a combining accent, a numbered list and messages of 2,800 and
+      // 10,000 characters all arrived exactly at 20 units per event.
       final calls = <(List<String>, Duration)>[];
       final dir = Directory.systemTemp.createTempSync('perch_helper_');
       addTearDown(() => dir.deleteSync(recursive: true));
@@ -564,12 +567,12 @@ void main() {
         calls.add((args, timeout));
         return (exitCode: 0, stdout: '{"result":"ok","posted":1}\n');
       });
-      expect(h2.warpTextChunk, 1);
+      expect(h2.warpTextChunk, 20);
       final steps = [TextStep('x' * 400)];
       await h2.send(1, MacSend(steps: steps));
       final spec = jsonDecode(utf8.decode(base64Decode(calls.single.$1[2]))) as Map<String, dynamic>;
-      expect((spec['steps'] as List).first, 'c:1');
-      expect(calls.single.$2, MacHelper.postTimeout(steps, chunk: 1) + const Duration(milliseconds: 2000));
+      expect((spec['steps'] as List).first, 'c:20');
+      expect(calls.single.$2, MacHelper.postTimeout(steps, chunk: 20) + const Duration(milliseconds: 2000));
       // Terminal.app keeps 20 per event.
       calls.clear();
       await h2.postSteps(1, steps);

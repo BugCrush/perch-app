@@ -144,8 +144,18 @@ class FakeConsoleTyper implements TerminalConsole, MessageTyper, DraftReader, Pr
   /// Whether [canOperate] says yes; null: whenever [supported].
   bool? operable;
 
+  /// Called with the call's number before [canOperate] answers (a test can hold one there,
+  /// as a slow look for the session's terminal).
+  Future<void> Function(int call)? onCanOperate;
+  int _canOperateCalls = 0;
+
   @override
-  Future<bool> canOperate(int pid) async => operable ?? supported;
+  Future<bool> canOperate(int pid) async {
+    final n = ++_canOperateCalls;
+    final hold = onCanOperate;
+    if (hold != null) await hold(n);
+    return operable ?? supported;
+  }
 
   /// Actions other than reading the screen.
   List<String> get presses => [for (final a in actions) if (a != 'screen') a];
