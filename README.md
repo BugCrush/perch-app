@@ -371,7 +371,7 @@ In short: Remote Control puts a session you chose onto your Claude account; Perc
 | **Waiting questions** | Questions, permissions and plans wait until you answer | Other dialogs expire after 5 minutes |
 | **New sessions from the phone** | In any folder on the machine (folder browser, name, model); the host starts on its own at log-in | Needs `claude rc` left running (server mode); sessions start in its folder or a new worktree |
 | **Beyond chat** | A task board synced across your machines; **Stop all** | — |
-| **Phones and browsers** | Android (iPhone is on the roadmap) | iPhone, Android and any browser (claude.ai/code) |
+| **Phones and browsers** | Android | iPhone, Android and any browser (claude.ai/code) |
 | **Setup** | A plugin, a small host, the app, pairing (and an invite code away from home during the beta) | Built into Claude Code: nothing to install |
 | **Reliability** | Reads the terminal and types into it, checked against each Claude Code version | Built into Claude Code, so it moves with it |
 | **Extras** | Model switching, attachments, push notifications | Diff view, model and effort switching, forking a session, VS Code and Desktop as hosts |
@@ -386,19 +386,15 @@ Both need the computer to stay on, can start sessions from the phone, take attac
   <source media="(prefers-reduced-motion: reduce) and (prefers-color-scheme: dark)" srcset="assets/readme/roadmap-3d-dark-still.webp">
   <source media="(prefers-reduced-motion: reduce)" srcset="assets/readme/roadmap-3d-light-still.webp">
   <source media="(prefers-color-scheme: dark)" srcset="assets/readme/roadmap-3d-dark.webp">
-  <img src="assets/readme/roadmap-3d-light.webp" width="100%" alt="Perch's flight path, a hand-drawn map with 3D landmarks. The trail so far: waiting to get back to the desk (before Perch); Perch is born on Windows and Android (November 2026); Perch on the Mac (November 2026); Perch 1.0 (26 November 2026). You are here: the beta with friends, where Perch's bird sits by the campfire. The trail ahead: Google Play, Perch's own domain and website, a Linux host, the iPhone app, and the X that marks the spot: the public launch, Perch for everyone.">
+  <img src="assets/readme/roadmap-3d-light.webp" width="100%" alt="Perch's flight path, a hand-drawn map with 3D landmarks. The trail so far: waiting to get back to the desk (before Perch); Perch is born on Windows and Android (November 2026); Perch on the Mac (November 2026); Perch 1.0 (26 November 2026); the beta with friends (from November 2026); Perch's website. You are here: the X that marks the spot, where Perch's bird sits by the treasure chest: the public launch, Perch for everyone.">
 </picture>
 
 - [x] Perch on Windows and Android
 - [x] Perch on the Mac
 - [x] Perch 1.0
-- [ ] **Now:** the beta with friends
-- [ ] Google Play
+- [x] The beta with friends
 - [x] Perch's website: [perch-ai.pages.dev](https://perch-ai.pages.dev)
-- [ ] Perch's own domain
-- [ ] A Linux build of the host (it runs on Linux from source today)
-- [ ] iPhone app
-- [ ] Public launch: Perch for everyone
+- [x] **Now:** the public launch, Perch for everyone
 
 ## Build it yourself
 

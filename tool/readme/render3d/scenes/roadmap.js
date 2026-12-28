@@ -1,11 +1,11 @@
 // Perch's flight path: the hand-torn map stays drawn, the landmarks on it are toys. The
-// trail so far is a puffy orange rope, the road ahead a row of beads. The clock by the
-// desk spins, the 1.0 flag waves, the camp fire flickers, the bird by it blinks, the globe
-// turns and the compass needle settles.
+// trail is a puffy orange rope, from the desk to the public launch. The clock by the desk
+// spins, the 1.0 flag waves, the camp fire flickers, the globe turns, the bird by the
+// treasure blinks and the compass needle settles.
 import { setup, THREE, puffy, chrome, soft, frontZ, C, lit, S, wx, wy, tau, span, bump, capped, inflate } from '../kit.js';
 import { makeBird } from '../logo.js';
 
-const W = 1280, H = 830;
+const W = 1280, H = 640;
 
 export async function build(card, q) {
   const k = await setup(card, q, W, H, { background: false, radius: 0 });
@@ -16,7 +16,6 @@ export async function build(card, q) {
     line: dark ? '#EADBCB' : '#3A2A1C',
     text: dark ? C.cream : '#2A1E14',
     quiet: dark ? '#A8968A' : '#806A55',
-    ahead: dark ? '#8C7B6E' : '#9A8166',
     panel: '#FBEBDC',
   };
 
@@ -26,53 +25,32 @@ export async function build(card, q) {
   const edge = [];
   const m = 10;
   const side = (x0, y0, x1, y1, n, nx, ny) => { for (let i = 0; i < n; i++) { const u = i / n, j = rnd() * 9; edge.push([x0 + (x1 - x0) * u + nx * j, y0 + (y1 - y0) * u + ny * j]); } };
-  side(m, m, W - m, m, 40, 0, 1); side(W - m, m, W - m, H - m, 24, -1, 0); side(W - m, H - m, m, H - m, 40, 0, -1); side(m, H - m, m, m, 24, 1, 0);
+  side(m, m, W - m, m, 40, 0, 1); side(W - m, m, W - m, H - m, 18, -1, 0); side(W - m, H - m, m, H - m, 40, 0, -1); side(m, H - m, m, m, 18, 1, 0);
   const sheetD = 'M' + edge.map(([x, y]) => `${x.toFixed(1)} ${y.toFixed(1)}`).join('L') + 'Z';
   const sheet = document.createElementNS('http://www.w3.org/2000/svg', 'path');
   sheet.setAttribute('d', sheetD); sheet.setAttribute('fill', t.sheet);
   k.under.appendChild(sheet);
   k.under.appendChild(k.rcUnder.path(sheetD, { stroke: t.edge, strokeWidth: 2, roughness: 0.8 }));
   const faint = { stroke: t.quiet, strokeWidth: 1.6, roughness: 0.9 };
-  for (const [x, y] of [[70, 724], [130, 744], [190, 722], [1040, 620], [1080, 636]]) k.under.appendChild(k.rcUnder.curve([[x, y], [x + 10, y - 7], [x + 20, y], [x + 30, y - 7], [x + 40, y]], faint));
+  for (const [x, y] of [[330, 588], [390, 602], [770, 592], [820, 604]]) k.under.appendChild(k.rcUnder.curve([[x, y], [x + 10, y - 7], [x + 20, y], [x + 30, y - 7], [x + 40, y]], faint));
   for (const [x, y] of [[560, 150], [610, 140]]) k.under.appendChild(k.rcUnder.linearPath([[x - 26, y + 20], [x, y - 8], [x + 26, y + 20]], faint));
   const palm = (px, py, s) => {
     k.under.appendChild(k.rcUnder.curve([[px, py], [px + 4 * s, py - 30 * s], [px + 2 * s, py - 60 * s]], { stroke: t.quiet, strokeWidth: 2, roughness: 0.8 }));
     for (const [dx, dy] of [[-30, 6], [-22, -10], [24, -8], [30, 8], [4, -22]]) k.under.appendChild(k.rcUnder.curve([[px + 2 * s, py - 60 * s], [px + 2 * s + dx * 0.5 * s, py - 60 * s + dy * s - 8 * s], [px + 2 * s + dx * s, py - 60 * s + dy * s + 6 * s]], { stroke: t.quiet, strokeWidth: 1.8, roughness: 0.8 }));
   };
-  palm(1180, 700, 1); palm(1216, 712, 0.75);
+  palm(1176, 606, 0.8); palm(1212, 612, 0.6);
   label('Perch’s flight path', 54, 62, hand(46, t.text));
-  label('the road so far, and the road ahead', 56, 100, hand(24, t.quiet, 500));
+  label('from the desk to everyone', 56, 100, hand(24, t.quiet, 500));
   k.svg.appendChild(k.rc.line(58, 126, 110, 126, { stroke: C.orange, strokeWidth: 4, roughness: 0.6 }));
-  label('done', 120, 127, hand(22, t.text, 500));
-  for (let x = 192; x < 244; x += 11) { const d = document.createElementNS('http://www.w3.org/2000/svg', 'circle'); d.setAttribute('cx', x); d.setAttribute('cy', 126); d.setAttribute('r', 3); d.setAttribute('fill', t.ahead); k.svg.appendChild(d); }
-  label('ahead', 252, 127, hand(22, t.text, 500));
-
-  // ---- The trail: a puffy rope so far, beads ahead.
-  const St = [[150, 270], [420, 270], [690, 270], [950, 270], [1020, 490], [740, 490], [500, 490], [250, 490], [330, 700], [860, 700]];
-  const via = [St[0], [285, 300], St[1], [555, 240], St[2], [820, 300], St[3], [1110, 268], [1212, 330], [1214, 440], [1150, 492], St[4],
-    [880, 520], St[5], [620, 460], St[6], [375, 520], St[7], [140, 560], [170, 660], St[8], [600, 730], St[9]];
-  const cut = 11;
+  // ---- The trail: a puffy rope.
+  const St = [[150, 270], [420, 270], [690, 270], [950, 270], [960, 500], [620, 500], [210, 500]];
+  const via = [St[0], [285, 300], St[1], [555, 240], St[2], [820, 300], St[3], [1110, 268], [1212, 330], [1214, 440], [1130, 506], St[4],
+    [800, 530], St[5], [430, 470], St[6]];
   const zT = -6;
-  const curve = (pts) => new THREE.CatmullRomCurve3(pts.map(([x, y]) => new THREE.Vector3(wx(x), wy(y), zT)), false, 'centripetal');
-  const done = curve(via.slice(0, cut + 1));
-  add(k.scene, new THREE.TubeGeometry(done, 400, 0.42, 14), puffy(lit.orange));
-  const ahead = curve(via.slice(cut));
-  const beadMat = puffy(dark ? '#8C7B6E' : '#C9B08E');
-  const len = ahead.getLength();
-  const beads = new THREE.Group();
-  k.scene.add(beads);
-  const nBeads = Math.floor(len / 2.0);
-  const beadList = [];
-  for (let i = 1; i < nBeads; i++) {
-    const b = new THREE.Mesh(new THREE.SphereGeometry(0.34, 12, 8), beadMat);
-    b.userData.noInk = true;
-    b.position.copy(ahead.getPointAt(i / nBeads));
-    beads.add(b);
-    beadList.push(b);
-  }
-  St.forEach(([x, y], i) => {
-    if (i === 9) return;
-    const s = add(k.scene, new THREE.SphereGeometry(i <= 4 ? 0.85 : 0.75, 20, 14), i <= 4 ? puffy(lit.orange) : soft(t.sheet === C.ink ? '#3A2E27' : '#FBEBDC'));
+  const trail = new THREE.CatmullRomCurve3(via.map(([x, y]) => new THREE.Vector3(wx(x), wy(y), zT)), false, 'centripetal');
+  add(k.scene, new THREE.TubeGeometry(trail, 520, 0.42, 14), puffy(lit.orange));
+  St.slice(0, -1).forEach(([x, y]) => {
+    const s = add(k.scene, new THREE.SphereGeometry(0.85, 20, 14), puffy(lit.orange));
     s.position.set(wx(x), wy(y), zT + 0.3);
   });
   const stopLabel = ([x, y], lines, date) => {
@@ -160,7 +138,7 @@ export async function build(card, q) {
     });
     stopLabel(St[3], ['Perch 1.0'], '26 Nov 2026');
   }
-  // 5. Beta with friends: tents, a fire, the bird. You are here.
+  // 5. Beta with friends: tents and a fire.
   {
     const [x, y] = St[4];
     for (const [tx, s] of [[x - 70, 0.85], [x - 20, 1]]) {
@@ -177,35 +155,14 @@ export async function build(card, q) {
       f.userData.s = s;
       return f;
     });
-    const bird = await makeBird(0.0125, { theme });
-    const bh = group(x + 104, y - 6, 0.5);
-    bh.add(bird.group);
-    bird.group.position.set(-555 * 0.0125, 612 * 0.0125, 0);
-    bh.rotation.y = -0.25;
     anim.push((tt) => {
       flames.forEach((f, i) => { const s = f.userData.s * (1 + 0.14 * Math.sin(tau * (5 * tt + i * 0.37)) + 0.08 * Math.sin(tau * (9 * tt + i))); f.scale.set(1, s / f.userData.s, 1); });
-      bird.eyeGroup.scale.y = 1 - 0.9 * bump(tt, 0.4, 0.015);
-      bh.rotation.z = 0.04 * Math.sin(tau * tt);
     });
-    const bx = x - 4, by = y - 178, bw = 168, bh2 = 52;
-    k.svg.appendChild(k.rc.rectangle(bx, by, bw, bh2, { stroke: C.orange, strokeWidth: 2.4, fill: t.sheet, fillStyle: 'solid', roughness: 1 }));
-    k.svg.appendChild(k.rc.linearPath([[bx + 116, by + bh2 - 2], [bx + 140, by + bh2 + 22], [bx + 140, by + bh2 - 2]], { stroke: C.orange, strokeWidth: 2.4, roughness: 0.8 }));
-    label('you are here!', bx + bw / 2, by + 26, hand(28, theme.accent), 'center');
-    stopLabel(St[4], ['Beta with friends'], 'now');
+    stopLabel(St[4], ['Beta with friends'], 'from Nov 2026');
   }
-  // 6. Google Play: a phone with a bag.
+  // 6. The website: a signpost and a turning globe.
   {
     const [x, y] = St[5];
-    const p = miniPhone(x, y - 55, 52, 86);
-    const bag = slab(-13, -18, 26, 24, 5, lit.orange, 1.0);
-    place(p.g, bag, puffy(lit.orange, { vertexColors: true }), p.z - 0.05);
-    p.g.add(k.ink(capped([[wx(-6), wy(-17), p.z + 0.2], [wx(-6), wy(-28), p.z + 0.2], [wx(6), wy(-28), p.z + 0.2], [wx(6), wy(-17), p.z + 0.2]], 0.18, chrome(C.amber, 0.08), { segments: 16, radial: 8 })));
-    k.tag(p.g, 0, 22, p.z + 0.3, 'store', hand(16, '#D8431F'), 'center');
-    stopLabel(St[5], ['Google Play']);
-  }
-  // 7. Own domain & website: a signpost and a turning globe.
-  {
-    const [x, y] = St[6];
     add(k.scene, new THREE.CylinderGeometry(0.26, 0.26, 9.6, 12), chrome('#E8D2BC', 0.12)).position.set(wx(x - 20), wy(y - 58), 0);
     const sign = group(x - 30, y - 88, 0.4);
     place(sign, inflate({ box: [-40, -18, 80, 36], res: 1.2, scale: S, radius: 8, depth: 0.8, dome: 0.05, soften: 0.3, smooth: 1, color: lit.orange, back: false,
@@ -218,33 +175,17 @@ export async function build(card, q) {
     for (const r of [0, Math.PI / 3, -Math.PI / 3]) { const ring = add(spin, new THREE.TorusGeometry(2.55, 0.1, 8, 48), chrome(C.amber, 0.1)); ring.rotation.y = r; }
     add(globe, new THREE.TorusGeometry(2.55, 0.1, 8, 48), chrome(C.amber, 0.1)).rotation.x = Math.PI / 2;
     anim.push((tt) => { spin.rotation.y = tau * tt / 3; });
-    stopLabel(St[6], ['Own domain', '& website']);
+    stopLabel(St[5], ['Perch’s website'], 'perch-ai.pages.dev');
   }
-  // 8. Linux host: a terminal.
+  // 7. The public launch: X marks the spot, the chest, the bird. You are here.
   {
-    const [x, y] = St[7];
-    const term = k.terminal(x, y - 54, 104, 76);
-    k.tag(term.g, -40, 12, term.z + 0.3, '&gt; Linux', hand(21, '#D8431F'));
-    stopLabel(St[7], ['Linux host']);
-  }
-  // 9. iPhone app.
-  {
-    const [x, y] = St[8];
-    const p = miniPhone(x, y - 56, 54, 88);
-    add(p.g, new THREE.CapsuleGeometry(0.22, 1.2, 4, 8), puffy('#2B231D')).rotation.z = Math.PI / 2;
-    p.g.children[p.g.children.length - 1].position.set(0, wy(-34), p.z + 0.1);
-    k.tag(p.g, 0, 4, p.z + 0.3, 'iPhone', hand(15, '#D8431F'), 'center');
-    stopLabel(St[8], ['iPhone app']);
-  }
-  // 10. X marks the spot, and the chest.
-  {
-    const [x, y] = St[9];
+    const [x, y] = St[6];
     for (const a of [Math.PI / 4, -Math.PI / 4]) {
       const c = add(k.scene, new THREE.CapsuleGeometry(0.5, 6.2, 8, 16), puffy(lit.orange));
       c.position.set(wx(x), wy(y - 2), 0);
       c.rotation.z = a;
     }
-    const chest = group(x + 110, y - 22, 0);
+    const chest = group(x - 92, y - 22, 0);
     add(chest, new THREE.BoxGeometry(9.2, 5.0, 4.4), puffy(dark ? '#B07A45' : '#C98A4B'));
     const lid = add(chest, new THREE.CapsuleGeometry(1.6, 6.4, 8, 24), puffy(dark ? '#B07A45' : '#C98A4B'));
     lid.rotation.z = Math.PI / 2; lid.scale.set(1, 1.45, 1.4); lid.position.y = 2.6;
@@ -254,9 +195,22 @@ export async function build(card, q) {
       const coin = add(chest, new THREE.CylinderGeometry(0.75, 0.75, 0.3, 24), chrome(C.amber, 0.06));
       coin.position.set(cx, cy, cz); coin.rotation.x = 1.2;
     }
-    chest.rotation.y = -0.35;
-    label('Public launch:', x + 112, y + 40, hand(28, theme.accent), 'center');
-    label('Perch for everyone', x + 112, y + 68, hand(27, t.text), 'center');
+    chest.rotation.y = 0.35;
+    label('Public launch:', x - 40, y + 44, hand(28, theme.accent), 'center');
+    label('Perch for everyone', x - 40, y + 72, hand(27, t.text), 'center');
+    const bird = await makeBird(0.0125, { theme });
+    const bh = group(x + 72, y - 14, 0.5);
+    bh.add(bird.group);
+    bird.group.position.set(-555 * 0.0125, 612 * 0.0125, 0);
+    bh.rotation.y = -0.25;
+    anim.push((tt) => {
+      bird.eyeGroup.scale.y = 1 - 0.9 * bump(tt, 0.4, 0.015);
+      bh.rotation.z = 0.04 * Math.sin(tau * tt);
+    });
+    const bx = x + 128, by = y - 130, bw = 168, bh2 = 52;
+    k.svg.appendChild(k.rc.rectangle(bx, by, bw, bh2, { stroke: C.orange, strokeWidth: 2.4, fill: t.sheet, fillStyle: 'solid', roughness: 1 }));
+    k.svg.appendChild(k.rc.linearPath([[bx + 26, by + bh2 - 2], [bx + 4, by + bh2 + 22], [bx + 50, by + bh2 - 2]], { stroke: C.orange, strokeWidth: 2.4, roughness: 0.8 }));
+    label('you are here!', bx + bw / 2, by + 26, hand(28, theme.accent), 'center');
     anim.push((tt) => { chest.position.y = wy(y - 22) + 0.15 * bump(tt, 0.75, 0.04); });
   }
   // The compass.
