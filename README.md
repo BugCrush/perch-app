@@ -53,7 +53,7 @@
 
 </div>
 
-> **Beta.** Perch is being tested by a small group. Expect rough edges and [tell us what breaks](https://github.com/BugCrush/perch-app/issues/new/choose): bugs, install trouble, ideas and first impressions are all welcome.
+> **Perch is new.** [Tell us what breaks](https://github.com/BugCrush/perch-app/issues/new/choose): bugs, install trouble, ideas and first impressions are all welcome.
 
 <details>
 <summary><b>Contents</b></summary>
@@ -241,7 +241,7 @@ Kept per conversation until you send them.
   <img src="assets/readme/install-3d-light.webp" width="100%" alt="Install in three steps, as small 3D toys. One: in Claude Code on the computer, add the plugin marketplace BugCrush/perch-app and install perch@perch; the Perch host installs in the background. Two: on the phone, install the Perch APK (perch-<version>.apk) from the latest release. Three: in Claude Code, /perch, Pair your phone; scan the QR code with the phone's camera; choose Allow at the computer.">
 </picture>
 
-**What you need:** Claude Code on the machine · **Windows 10 or 11 (x64)** or **macOS on Apple Silicon** · an **Android phone**, Android 7.0 or newer (no iPhone app yet). On the same Wi-Fi Perch works on its own; **away from home** it goes through a relay, which during the beta needs an **invite code**.
+**What you need:** Claude Code on the machine · **Windows 10 or 11 (x64)** or **macOS on Apple Silicon** · an **Android phone**, Android 7.0 or newer (no iPhone app yet). On the same Wi-Fi Perch works on its own; **away from home** it goes through a shared relay, which needs an **invite code** ([request one](https://github.com/BugCrush/perch-app/issues/new?template=5-invite.yml)).
 
 ### 1. On each computer: the Claude Code plugin
 
@@ -281,7 +281,7 @@ On Samsung phones: if notifications arrive late while the screen is off, set **S
 <details>
 <summary><b>Away from home:</b> the invite code</summary>
 
-If `/perch` says **"this relay needs an invite code"**, choose **Enter invite code**, type the code you were sent (`perch-xxxx-xxxx-xxxx`) and **Save**. On the same Wi-Fi everything works without it.
+If `/perch` says **"this relay needs an invite code"**, choose **Enter invite code**, type the code you were sent (`perch-xxxx-xxxx-xxxx`) and **Save**. No code yet? [Request one](https://github.com/BugCrush/perch-app/issues/new?template=5-invite.yml). On the same Wi-Fi everything works without it.
 
 </details>
 
@@ -337,7 +337,7 @@ Please report problems in [Issues](https://github.com/BugCrush/perch-app/issues)
 <details>
 <summary><b>Where do I get an invite code?</b></summary>
 
-From the person who invited you to the beta. Each code is personal; please don't share it. This repository holds no codes.
+[Request one with this form](https://github.com/BugCrush/perch-app/issues/new?template=5-invite.yml). The relay is shared and has a daily allowance, so codes are given out a few at a time, and each is sent to you privately. A code is personal; please don't share it, and never post it in an issue. On the same Wi-Fi as your computer you don't need one, and you can also [run your own relay](#build-it-yourself).
 
 </details>
 
@@ -372,7 +372,7 @@ In short: Remote Control puts a session you chose onto your Claude account; Perc
 | **New sessions from the phone** | In any folder on the machine (folder browser, name, model); the host starts on its own at log-in | Needs `claude rc` left running (server mode); sessions start in its folder or a new worktree |
 | **Beyond chat** | A task board synced across your machines; **Stop all** | — |
 | **Phones and browsers** | Android | iPhone, Android and any browser (claude.ai/code) |
-| **Setup** | A plugin, a small host, the app, pairing (and an invite code away from home during the beta) | Built into Claude Code: nothing to install |
+| **Setup** | A plugin, a small host, the app, pairing (and an invite code away from home) | Built into Claude Code: nothing to install |
 | **Reliability** | Reads the terminal and types into it, checked against each Claude Code version | Built into Claude Code, so it moves with it |
 | **Extras** | Model switching, attachments, push notifications | Diff view, model and effort switching, forking a session, VS Code and Desktop as hosts |
 
