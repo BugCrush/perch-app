@@ -134,6 +134,10 @@ class LinkWatch {
   /// How long a check, or a new link's `welcome`, may take before the link counts as dead.
   final Duration answerWithin;
 
+  /// The same on coming back to the foreground, where the owner is looking: a link that
+  /// died in the background is replaced this soon (never later than [answerWithin]).
+  final Duration resumeAnswerWithin;
+
   /// How long a relay wait for the machine ("not connected to the relay") lasts before it
   /// is started again from scratch (in case a `hostOnline` was missed).
   final Duration waitingRetry;
@@ -141,12 +145,18 @@ class LinkWatch {
   const LinkWatch(
       {this.quietCheck = const Duration(seconds: 30),
       this.answerWithin = const Duration(seconds: 10),
+      this.resumeAnswerWithin = const Duration(seconds: 3),
       this.waitingRetry = const Duration(minutes: 2)});
 }
 
+/// How often in a row a machine is tried before the app leaves it offline. A new round
+/// starts when the app comes back to the foreground, on a pull on the home screen, with
+/// Reconnect, when the relay says the machine is back, and when a working link drops.
+const connectTries = 3;
+
 /// What the app says when a different Perch machine answers at one of this machine's LAN
 /// addresses (it cannot tell a reset of this machine from another machine there).
-const otherMachineMessage = 'At this machine\'s address another Perch machine answers. Perch keeps trying; '
+const otherMachineMessage = 'At this machine\'s address another Perch machine answers; '
     'if Perch on this machine was reset (forget-devices), pair again by scanning its QR code.';
 
 /// The relay's close codes for a device socket it refused by token: this id wants its own
@@ -912,6 +922,14 @@ class HostConnection {
   String? _olderHost;
   Timer? _retry;
   Duration _backoff = const Duration(seconds: 1);
+
+  /// Tries of this round so far (see [connectTries]), and LAN probes of a relay wait.
+  int _tries = 0;
+  int _waitProbes = 0;
+
+  /// Whether this round has tries left. The board page in a browser on the machine itself
+  /// has no pull and no foreground to come back to: it keeps trying.
+  bool get _mayTry => _tries < connectTries || deviceId == boardPageDeviceId;
   bool _disposed = false;
 
   /// [watch]'s timers: the quiet check, a check's answer, a new link's welcome.
@@ -1081,14 +1099,51 @@ class HostConnection {
 
   /// Connects now: every LAN address at once (the first to finish the handshake wins);
   /// with no answer within [lanTimeout], the relay. While on the relay it tries the LAN
-  /// again every [lanRetryInterval] and moves over quietly when it answers. Afterwards it
-  /// reconnects by itself with 1s, 2s, 4s … max 15s backoff, but never when pairing is
-  /// needed, the host is too old, or it stopped remote access.
+  /// again every [lanRetryInterval] and moves over quietly when it answers. A try that fails
+  /// is repeated after 1s, then 2s: [connectTries] in all, then the machine stays offline
+  /// until a new round (this call is one). Never when pairing is needed, the host is too
+  /// old, or it stopped remote access.
   ///
   /// [quiet]: the state shown stays as it is until the new try settles (a relay wait
   /// started again by [LinkWatch.waitingRetry]).
   void connect({bool quiet = false}) {
+    _tries = 0;
+    _waitProbes = 0;
+    _backoff = const Duration(seconds: 1);
+    _try(quiet: quiet);
+  }
+
+  /// The owner pulled the home screen down: a new round for a machine that is not online
+  /// (a link that looks online is checked). Ends when the round's first try ends; the
+  /// others follow by themselves.
+  Future<void> refresh() async {
+    switch (_link.value) {
+      case LinkState.needsPairing || LinkState.removed || LinkState.denied:
+        return; // trying again cannot help
+      case LinkState.online || LinkState.awaitingApproval:
+        _check(resumed: true);
+        return;
+      default:
+        break;
+    }
     if (_disposed) return;
+    connect();
+    final ended = Completer<void>();
+    void look() {
+      if (_link.value != LinkState.connecting && !ended.isCompleted) ended.complete();
+    }
+
+    _link.addListener(look);
+    look();
+    // A little more than a try can take (a removed machine never says it ended).
+    await ended.future.timeout(lanTimeout + relayTimeout + const Duration(seconds: 1), onTimeout: () {});
+    if (!_disposed) _link.removeListener(look);
+  }
+
+  /// One try of the round.
+  void _try({bool quiet = false}) {
+    if (_disposed) return;
+    _tries++;
     _retry?.cancel();
     _closeAll();
     if (machine.needsPairing) {
@@ -1332,13 +1387,8 @@ class HostConnection {
     }
   }
 
-  /// Starts again at once, the backoff from the start.
-  void _reconnectNow({bool quiet = false}) {
-    if (_disposed) return;
-    _retry?.cancel();
-    _backoff = const Duration(seconds: 1);
-    connect(quiet: quiet);
-  }
+  /// Starts again at once with a new round.
+  void _reconnectNow() => connect();
 
   void _adopt(_Attempt a) {
     _pending.remove(a);
@@ -1496,6 +1546,10 @@ class HostConnection {
       _stopProbing();
       return;
     }
+    if (_active == null && ++_waitProbes > connectTries) {
+      _stopProbing(); // the relay says when the machine is back
+      return;
+    }
     for (final p in _probes) {
       p.close();
     }
@@ -1580,7 +1634,8 @@ class HostConnection {
     }
     _link.value = LinkState.offline;
     _retry?.cancel();
-    _retry = Timer(_backoff, connect);
+    if (!_mayTry) return; // offline until a new round
+    _retry = Timer(_backoff, _try);
     final next = _backoff * 2;
     _backoff = next > const Duration(seconds: 15) ? const Duration(seconds: 15) : next;
   }
@@ -1602,7 +1657,7 @@ class HostConnection {
     final waitedAt = _waitingAt;
     if (_waiting != null && waitedAt != null && now.difference(waitedAt) >= w.waitingRetry) {
       // A missed hostOnline must not keep the phone waiting: ask the relay again.
-      _reconnectNow(quiet: true);
+      if (_mayTry) _try(quiet: true);
       return;
     }
     if (_active != null || _waiting != null) {
@@ -1610,13 +1665,16 @@ class HostConnection {
       return;
     }
     // Offline with nothing under way and no retry (should not happen): try again.
-    if (_link.value == LinkState.offline && _pending.isEmpty && !(_retry?.isActive ?? false)) _reconnectNow();
+    if (_mayTry && _link.value == LinkState.offline && _pending.isEmpty && !(_retry?.isActive ?? false)) _try();
   }
 
   /// Asks the far end for any answer; none within [LinkWatch.answerWithin]: the link is dead.
-  void _check() {
+  /// [resumed]: the owner is looking, so the answer has less time, an older check does not
+  /// stand in for this one, and a dead link is replaced at once (never shown as offline).
+  void _check({bool resumed = false}) {
     final w = watch;
     final a = _active ?? _waiting;
+    if (resumed) _answerTimer?.cancel();
     if (w == null || a == null || (_answerTimer?.isActive ?? false)) return;
     if (a.route == LinkRoute.relay) {
       a.add('ping'); // the relay's own `pong`, never forwarded to the host
@@ -1626,9 +1684,15 @@ class HostConnection {
       return;
     }
     final sent = DateTime.now();
-    _answerTimer = Timer(w.answerWithin, () {
+    final within = resumed && w.resumeAnswerWithin < w.answerWithin ? w.resumeAnswerWithin : w.answerWithin;
+    _answerTimer = Timer(within, () {
       if (_disposed || !identical(_active ?? _waiting, a)) return;
-      if (_lastHeard.isBefore(sent)) _linkDead(a);
+      if (!_lastHeard.isBefore(sent)) return;
+      if (resumed) {
+        _reconnectNow();
+      } else {
+        _linkDead(a);
+      }
     });
   }
 
@@ -1645,16 +1709,18 @@ class HostConnection {
     _onDisconnected();
   }
 
-  /// The app came back to the foreground: an offline link starts again at once (the retry
-  /// timer may be up to 15 s away, and a relay wait has none); a link that looks online is
-  /// checked now.
+  /// The app came back to the foreground: a new round of tries for a link that is offline
+  /// (the last one may be used up) or still connecting; a link that looks online is checked
+  /// now. Android cuts the network of an app in the background (always with Battery Saver),
+  /// so a try begun there can never answer: left alone it ran out 11.5 s after the owner
+  /// opened the app, which then said "offline" (found 2026-12-29).
   void _resumed() {
     if (_disposed) return;
     switch (_link.value) {
-      case LinkState.offline:
+      case LinkState.offline || LinkState.connecting:
         _reconnectNow();
       case LinkState.online || LinkState.awaitingApproval:
-        _check();
+        _check(resumed: true);
       default:
         break;
     }
@@ -1737,6 +1803,8 @@ class HostConnection {
         _welcomeTimer?.cancel();
         _waitingSince = null;
         _link.value = LinkState.online;
+        _tries = 0;
+        _waitProbes = 0;
         _backoff = const Duration(seconds: 1);
         if (focusedSession != null) _sendFocus();
         for (final f in _feeds.values) {
@@ -1844,6 +1912,7 @@ class HostConnection {
         _lastError.value = 'Waiting for approval on $ownName. Allow this device there.';
         _welcomeTimer?.cancel();
         _link.value = LinkState.awaitingApproval;
+        _tries = 0;
         _backoff = const Duration(seconds: 1);
       case DeviceKey(:final key, :final permission):
         _permission.value = permission;

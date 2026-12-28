@@ -3,6 +3,7 @@ import 'dart:convert';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:material_ui/material_ui.dart';
+import 'package:perch_app/src/connection/host_connection.dart';
 import 'package:perch_app/src/connection/machine_store.dart';
 import 'package:perch_app/src/connection/pair_links.dart';
 import 'package:perch_app/src/state/providers.dart';
@@ -352,6 +353,43 @@ void main() {
     await settle(tester);
     expect(find.text('Not paired'), findsOneWidget);
     expect(find.byKey(const ValueKey('pair-again-m1')), findsOneWidget);
+  });
+
+  testWidgets('pulling the home screen down tries an offline machine again', (tester) async {
+    channels.modeFor = (_) => FakeMode.refuse;
+    seed([testMachine(label: 'Desk').toJson()]);
+    await pumpScreen(tester);
+    // The round runs out: three tries, then nothing more by itself.
+    for (var i = 0; i < 12; i++) {
+      await tester.pump(const Duration(seconds: 1));
+    }
+    final before = channels.hosts.length;
+    expect(before, connectTries);
+    await tester.pump(const Duration(seconds: 30));
+    expect(channels.hosts.length, before);
+    channels.modeFor = (_) => FakeMode.host;
+    // A small pull does nothing; about a quarter of the list's height does.
+    final list = find.byKey(const ValueKey('home-list'));
+    await tester.drag(list, const Offset(0, 60));
+    for (var i = 0; i < 4; i++) {
+      await tester.pump(const Duration(milliseconds: 500)); // the circle goes away again
+    }
+    expect(channels.hosts.length, before);
+    await tester.fling(list, Offset(0, tester.getSize(list).height * 0.45), 1500);
+    await tester.pump();
+    await tester.pump(const Duration(milliseconds: 400));
+    expect(find.byType(RefreshProgressIndicator), findsOneWidget);
+    for (var i = 0; i < 20 && channels.hosts.length == before; i++) {
+      await tester.pump(const Duration(milliseconds: 100)); // the list settles, then it starts
+    }
+    expect(channels.hosts.length, before + 1);
+    channels.last.send(welcome);
+    channels.last.send(const Sessions(sessions: []));
+    await settle(tester);
+    await tester.pump(const Duration(seconds: 1));
+    await tester.pump(const Duration(seconds: 1));
+    expect(find.byType(RefreshProgressIndicator), findsNothing);
+    expect(find.textContaining('Online'), findsOneWidget);
   });
 
   testWidgets('reconnect_and_remove_from_the_menu', (tester) async {

@@ -117,6 +117,71 @@ void main() {
       await eventually(() => channels.hosts.length == 2, timeout: const Duration(seconds: 2));
     });
 
+    test('coming back while still connecting starts again at once', () async {
+      // Found 2026-12-29: with Battery Saver on, Android cuts Perch's network in the
+      // background. A try started there could never answer; coming back left it to run out
+      // (LAN 1.5 s, relay 10 s), so the owner saw "connecting", then "offline".
+      channels.modeFor = (_) => FakeMode.silent;
+      final c = HostConnection(testMachine(lan: const ['192.168.1.20:8787'], relayUrl: relay),
+          channelFactory: channels.factory,
+          deviceId: 'dev-7',
+          lanTimeout: const Duration(seconds: 20),
+          relayTimeout: const Duration(seconds: 20));
+      conns.add(c);
+      c.appInForeground = false;
+      c.connect();
+      await pump(50);
+      expect(c.link.value, LinkState.connecting);
+      final stuck = channels.hosts.single;
+      channels.modeFor = (_) => FakeMode.host; // in front again: the network is back
+      final seen = <LinkState>[];
+      c.link.addListener(() => seen.add(c.link.value));
+      c.appInForeground = true;
+      await eventually(() => channels.hosts.length == 2, timeout: const Duration(seconds: 1));
+      expect(stuck.closedByClient, isTrue);
+      channels.last.send(welcome);
+      await eventually(() => c.link.value == LinkState.online);
+      expect(seen, isNot(contains(LinkState.offline)));
+    });
+
+    test('on resume a dead link is replaced quickly, without showing offline', () async {
+      final c = make(
+          watch: const LinkWatch(
+              quietCheck: Duration(hours: 1),
+              answerWithin: Duration(seconds: 20),
+              resumeAnswerWithin: Duration(milliseconds: 200),
+              waitingRetry: Duration(hours: 1)))
+        ..connect();
+      channels.last.send(welcome);
+      await eventually(() => c.link.value == LinkState.online);
+      c.appInForeground = false;
+      channels.last.dead = true;
+      final seen = <LinkState>[];
+      c.link.addListener(() => seen.add(c.link.value));
+      c.appInForeground = true;
+      await eventually(() => channels.hosts.length == 2, timeout: const Duration(seconds: 2));
+      channels.last.send(welcome);
+      await eventually(() => c.link.value == LinkState.online);
+      expect(seen, isNot(contains(LinkState.offline)));
+    });
+
+    test('a check left over from the background does not delay the one on resume', () async {
+      channels.answerProbes = false; // it gets the check and never answers
+      final c = make(
+          watch: const LinkWatch(
+              quietCheck: Duration(milliseconds: 100),
+              answerWithin: Duration(seconds: 20),
+              resumeAnswerWithin: Duration(milliseconds: 200),
+              waitingRetry: Duration(hours: 1)))
+        ..connect();
+      channels.last.send(welcome);
+      await eventually(() => c.link.value == LinkState.online);
+      await eventually(() => channels.last.messages.whereType<ListDevices>().isNotEmpty); // a slow check is out
+      c.appInForeground = false;
+      c.appInForeground = true;
+      await eventually(() => channels.hosts.length == 2, timeout: const Duration(seconds: 2));
+    });
+
     test('a live link answers its checks and stays as it is', () async {
       channels.modeFor = (u) => isRelay(u) ? FakeMode.host : FakeMode.refuse;
       final viaRelay = make(relayUrl: relay, watch: fastWatch)..connect();
@@ -151,6 +216,93 @@ void main() {
       await eventually(() => channels.last.session != null && channels.last.messages.isNotEmpty);
       expect(c.link.value, LinkState.connecting); // the host never says welcome
       await eventually(() => channels.hosts.length == 2, timeout: const Duration(seconds: 3));
+    });
+  });
+
+  group('three tries, then offline until a new round', () {
+    FakeMode nobody(Uri _) => FakeMode.silent;
+
+    test('a machine that does not answer is tried three times and left offline', () async {
+      channels.modeFor = nobody;
+      final c = make(watch: fastWatch)..connect();
+      await eventually(() => channels.hosts.length == connectTries, timeout: const Duration(seconds: 6));
+      await eventually(() => c.link.value == LinkState.offline);
+      await pump(5000); // the fourth try would have come after 4 s
+      expect(channels.hosts.length, connectTries);
+      expect(c.link.value, LinkState.offline);
+    }, timeout: const Timeout(Duration(seconds: 30)));
+
+    test('locked phone: tries used up in the background do not count when the owner is back', () async {
+      final c = make(watch: fastWatch)..connect();
+      channels.last.send(welcome);
+      await eventually(() => c.link.value == LinkState.online);
+      c.appInForeground = false; // locked: Android closes the socket and blocks new ones
+      channels.modeFor = nobody;
+      channels.last.close();
+      await eventually(() => channels.hosts.length == 1 + connectTries, timeout: const Duration(seconds: 8));
+      await eventually(() => c.link.value == LinkState.offline);
+      await pump(300);
+      channels.modeFor = (_) => FakeMode.host;
+      c.appInForeground = true;
+      expect(c.link.value, LinkState.connecting);
+      expect(channels.hosts.length, 2 + connectTries);
+      channels.last.send(welcome);
+      await eventually(() => c.link.value == LinkState.online);
+      // And a link that worked gets a whole round again when it drops.
+      channels.modeFor = nobody;
+      channels.last.close();
+      await eventually(() => channels.hosts.length == 2 + 2 * connectTries, timeout: const Duration(seconds: 8));
+    }, timeout: const Timeout(Duration(seconds: 40)));
+
+    test('a relay wait is asked again only within the round, and still hears hostOnline', () async {
+      channels.modeFor = (u) => isRelay(u) ? FakeMode.silent : FakeMode.refuse;
+      final c = make(relayUrl: relay, watch: const LinkWatch(
+          quietCheck: Duration(milliseconds: 200),
+          answerWithin: Duration(seconds: 20),
+          waitingRetry: Duration(milliseconds: 300)))
+        ..connect();
+      for (var i = 1; i <= connectTries; i++) {
+        await eventually(() => relaySockets() == i, timeout: const Duration(seconds: 3));
+        channels.lastTo('wss://').sendRaw('{"t":"hostOffline"}');
+      }
+      await pump(1500);
+      expect(relaySockets(), connectTries);
+      expect(c.link.value, LinkState.offline);
+      channels.modeFor = (u) => isRelay(u) ? FakeMode.host : FakeMode.refuse;
+      channels.lastTo('wss://').sendRaw('{"t":"hostOnline"}'); // the machine is switched on
+      await eventually(() => relaySockets() == connectTries + 1);
+      channels.lastTo('wss://').send(relayWelcome);
+      await eventually(() => c.link.value == LinkState.online);
+    });
+
+    test('the board page in a browser keeps trying', () async {
+      channels.modeFor = nobody;
+      final c = HostConnection(testMachine(lan: const ['localhost:8787']),
+          channelFactory: channels.factory, deviceId: boardPageDeviceId, lanTimeout: const Duration(milliseconds: 50));
+      conns.add(c);
+      c.connect();
+      await eventually(() => channels.hosts.length > connectTries, timeout: const Duration(seconds: 12));
+    }, timeout: const Timeout(Duration(seconds: 30)));
+
+    test('refresh starts a new round and ends with its first try', () async {
+      channels.modeFor = nobody;
+      final c = make()..connect();
+      await eventually(() => channels.hosts.length == connectTries, timeout: const Duration(seconds: 6));
+      await eventually(() => c.link.value == LinkState.offline);
+      await c.refresh();
+      expect(channels.hosts.length, connectTries + 1);
+      expect(c.link.value, LinkState.offline);
+      await eventually(() => channels.hosts.length == 2 * connectTries, timeout: const Duration(seconds: 6));
+    }, timeout: const Timeout(Duration(seconds: 30)));
+
+    test('refresh leaves a working link alone', () async {
+      final c = make(watch: fastWatch)..connect();
+      channels.last.send(welcome);
+      await eventually(() => c.link.value == LinkState.online);
+      await c.refresh();
+      await pump(500);
+      expect(channels.hosts.length, 1);
+      expect(c.link.value, LinkState.online);
     });
   });
 

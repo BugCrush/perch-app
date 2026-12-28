@@ -2,7 +2,7 @@
 // kill switch, over the bird.
 import 'package:flutter/widgets.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
-import 'package:material_ui/material_ui.dart' show Icons;
+import 'package:material_ui/material_ui.dart' show AlwaysScrollableScrollPhysics, Icons, RefreshIndicator;
 import 'package:perch_protocol/perch_protocol.dart';
 
 import '../connection/host_connection.dart';
@@ -43,6 +43,14 @@ List<(HostConnection, SessionSummary)> waitingOnYou(List<HostConnection> connect
             if (wantsYou(s)) (c, s)
     ];
 
+/// A pull on the home screen: every machine that is not online gets a new round of tries.
+/// Ends (and the circle goes) when each one's first try has; the circle turns for at least
+/// a moment, so a pull with every machine online is seen to do something.
+Future<void> refreshMachines(List<HostConnection> connections) => Future.wait([
+      for (final c in connections) c.refresh(),
+      Future<void>.delayed(const Duration(milliseconds: 600)),
+    ]);
+
 class HomeScreen extends ConsumerWidget {
   final OpenMachine onOpen;
   final OpenSession onOpenSession;
@@ -66,86 +74,95 @@ class HomeScreen extends ConsumerWidget {
         ]),
         builder: (context, _) {
           final waiting = waitingOnYou(connections);
-          return ListView(
-            key: const ValueKey('home-list'),
-            padding: screenPadding(context),
-            children: [
-              Row(children: [
-                GlassOrb(
-                  key: const ValueKey('open-menu'),
-                  icon: Icons.menu_rounded,
-                  label: 'Menu: models, accounts, projects, appearance, checks',
-                  onTap: () => showAppMenu(context),
-                ),
-                const Spacer(),
-                GlassOrb(
-                  key: const ValueKey('open-search'),
-                  icon: Icons.search_rounded,
-                  label: 'Search every conversation',
-                  onTap: () => openGlass<void>(context, SearchScreen(connections: connections)),
-                ),
-              ]),
-              const SizedBox(height: 14),
-              const UpdateNotice(),
-              const AccountsNotice(),
-              for (final c in connections) CompatibilityNotice(connection: c, untested: false),
-              SizedBox(height: h * 0.06),
-              Center(child: NeedYouHero(count: waiting.length)),
-              const SizedBox(height: 18),
-              Row(mainAxisAlignment: MainAxisAlignment.center, crossAxisAlignment: CrossAxisAlignment.start, children: [
-                HomeAction(
-                  orbKey: const ValueKey('add-machine'),
-                  icon: Icons.center_focus_strong_rounded,
-                  label: 'Add machine',
-                  onTap: () => openAddMachine(context),
-                ),
-                const SizedBox(width: 28),
-                HomeAction(
-                  orbKey: const ValueKey('open-board'),
-                  icon: Icons.view_kanban_rounded,
-                  label: 'Board',
-                  note: boardReviewNote(connections),
-                  onTap: () => onOpenBoard(context),
-                ),
-              ]),
-              const SizedBox(height: 28),
-              // Dark glass: it stays readable wherever it scrolls over the bird.
-              Frost(
-                rim: true,
-                tone: G.deep,
-                tint: 0.5,
-                padding: const EdgeInsets.fromLTRB(16, 14, 12, 8),
-                child: Column(crossAxisAlignment: CrossAxisAlignment.stretch, children: [
-                  Text('MACHINES', style: gCaps(11)),
-                  const SizedBox(height: 6),
-                  for (final c in connections) MachineRow(key: ValueKey('machine-${c.machine.id}'), connection: c, onOpen: onOpen),
-                  if (machines.isEmpty)
-                    Padding(
-                      padding: const EdgeInsets.symmetric(vertical: 10),
-                      child: Text('No machines yet. Start the Perch host on a computer and add it with its QR code.',
-                          style: gSans(14, FontWeight.w500, color: G.muted)),
-                    ),
-                ]),
-              ),
-              if (waiting.isNotEmpty) ...[
-                const SizedBox(height: 22),
-                Text('WAITING ON YOU', style: gCaps(11)),
-                const SizedBox(height: 10),
-                for (final (c, s) in waiting)
-                  Padding(
-                    padding: const EdgeInsets.only(bottom: 10),
-                    child: SessionRow(
-                        key: ValueKey('waiting-${c.machine.id}-${s.id}'),
-                        connection: c,
-                        session: s,
-                        prefs: prefs,
-                        onOpen: onOpenSession,
-                        showMachine: true),
+          return RefreshIndicator(
+            key: const ValueKey('home-refresh'),
+            onRefresh: () => refreshMachines(connections),
+            color: Perch.ember,
+            backgroundColor: G.deep,
+            edgeOffset: MediaQuery.paddingOf(context).top,
+            child: ListView(
+              key: const ValueKey('home-list'),
+              // A short list can be pulled down too.
+              physics: const AlwaysScrollableScrollPhysics(),
+              padding: screenPadding(context),
+              children: [
+                Row(children: [
+                  GlassOrb(
+                    key: const ValueKey('open-menu'),
+                    icon: Icons.menu_rounded,
+                    label: 'Menu: models, accounts, projects, appearance, checks',
+                    onTap: () => showAppMenu(context),
                   ),
+                  const Spacer(),
+                  GlassOrb(
+                    key: const ValueKey('open-search'),
+                    icon: Icons.search_rounded,
+                    label: 'Search every conversation',
+                    onTap: () => openGlass<void>(context, SearchScreen(connections: connections)),
+                  ),
+                ]),
+                const SizedBox(height: 14),
+                const UpdateNotice(),
+                const AccountsNotice(),
+                for (final c in connections) CompatibilityNotice(connection: c, untested: false),
+                SizedBox(height: h * 0.06),
+                Center(child: NeedYouHero(count: waiting.length)),
+                const SizedBox(height: 18),
+                Row(mainAxisAlignment: MainAxisAlignment.center, crossAxisAlignment: CrossAxisAlignment.start, children: [
+                  HomeAction(
+                    orbKey: const ValueKey('add-machine'),
+                    icon: Icons.center_focus_strong_rounded,
+                    label: 'Add machine',
+                    onTap: () => openAddMachine(context),
+                  ),
+                  const SizedBox(width: 28),
+                  HomeAction(
+                    orbKey: const ValueKey('open-board'),
+                    icon: Icons.view_kanban_rounded,
+                    label: 'Board',
+                    note: boardReviewNote(connections),
+                    onTap: () => onOpenBoard(context),
+                  ),
+                ]),
+                const SizedBox(height: 28),
+                // Dark glass: it stays readable wherever it scrolls over the bird.
+                Frost(
+                  rim: true,
+                  tone: G.deep,
+                  tint: 0.5,
+                  padding: const EdgeInsets.fromLTRB(16, 14, 12, 8),
+                  child: Column(crossAxisAlignment: CrossAxisAlignment.stretch, children: [
+                    Text('MACHINES', style: gCaps(11)),
+                    const SizedBox(height: 6),
+                    for (final c in connections) MachineRow(key: ValueKey('machine-${c.machine.id}'), connection: c, onOpen: onOpen),
+                    if (machines.isEmpty)
+                      Padding(
+                        padding: const EdgeInsets.symmetric(vertical: 10),
+                        child: Text('No machines yet. Start the Perch host on a computer and add it with its QR code.',
+                            style: gSans(14, FontWeight.w500, color: G.muted)),
+                      ),
+                  ]),
+                ),
+                if (waiting.isNotEmpty) ...[
+                  const SizedBox(height: 22),
+                  Text('WAITING ON YOU', style: gCaps(11)),
+                  const SizedBox(height: 10),
+                  for (final (c, s) in waiting)
+                    Padding(
+                      padding: const EdgeInsets.only(bottom: 10),
+                      child: SessionRow(
+                          key: ValueKey('waiting-${c.machine.id}-${s.id}'),
+                          connection: c,
+                          session: s,
+                          prefs: prefs,
+                          onOpen: onOpenSession,
+                          showMachine: true),
+                    ),
+                ],
+                const SizedBox(height: 18),
+                Center(child: StopAllButton(connections: connections)),
               ],
-              const SizedBox(height: 18),
-              Center(child: StopAllButton(connections: connections)),
-            ],
+            ),
           );
         },
       ),
