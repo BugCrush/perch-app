@@ -69,10 +69,8 @@ PromptRequest trustPrompt(String sessionId, String cwd) => PromptRequest(
 bool laterQuestionStep(String screen, Object? questions) {
   if (detectDialog(screen) != DialogKind.question) return false;
   if (isReviewScreen(screen)) return true;
-  for (final line in screen.replaceAll('\r', '').split('\n')) {
-    final t = line.trim();
-    if (t.startsWith('←') && t.contains('Submit')) return t.contains('☒');
-  }
+  final answered = answeredTab(screen);
+  if (answered != null) return answered;
   if (questions is! List || questions.length < 2) return false;
   String? text(Object? q) => q is Map && q['question'] is String ? q['question'] as String : null;
   final first = text(questions.first);

@@ -15,7 +15,7 @@ import 'release_notes.dart';
 import 'version_store.dart';
 
 /// Claude Code versions this Perch build was checked against (update with each check).
-const checkedClaudeVersions = ['2.1.323', '2.1.325', '2.1.326', '2.1.327', '2.1.328', '2.1.329', '2.1.330', '2.1.331', '2.1.332', '2.1.333', '2.1.334', '2.1.335', '2.1.336', '2.1.337'];
+const checkedClaudeVersions = ['2.1.323', '2.1.325', '2.1.326', '2.1.327', '2.1.328', '2.1.329', '2.1.330', '2.1.331', '2.1.332', '2.1.333', '2.1.334', '2.1.335', '2.1.336', '2.1.337', '2.1.358'];
 
 /// Compares dotted versions; negative when a < b. Each part counts by its leading digits
 /// (`333-beta` is 333; a part without any is 0).

@@ -79,7 +79,6 @@ class HomeScreen extends ConsumerWidget {
             onRefresh: () => refreshMachines(connections),
             color: Perch.ember,
             backgroundColor: G.deep,
-            edgeOffset: MediaQuery.paddingOf(context).top,
             child: ListView(
               key: const ValueKey('home-list'),
               // A short list can be pulled down too.

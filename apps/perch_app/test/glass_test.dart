@@ -211,19 +211,21 @@ void main() {
     });
   });
 
-  testWidgets('glass keeps blurring while a list is pulled past its top', (tester) async {
+  testWidgets('glass keeps blurring while a list is pulled past its end', (tester) async {
     SharedPreferences.setMockInitialValues({});
     await pumpApp(tester);
     expect(find.byType(StretchingOverscrollIndicator), findsNothing);
     final list = find.byKey(const ValueKey('home-list'));
+    final position = tester.state<ScrollableState>(find.descendant(of: list, matching: find.byType(Scrollable))).position;
+    position.jumpTo(position.maxScrollExtent);
+    await tester.pump();
     final gesture = await tester.startGesture(tester.getTopLeft(list) + const Offset(40, 300));
     for (var i = 0; i < 8; i++) {
-      await gesture.moveBy(const Offset(0, 30));
+      await gesture.moveBy(const Offset(0, -30));
       await tester.pump(const Duration(milliseconds: 16));
     }
-    // Still holding, pulled past the top: the list shows overscroll feedback (a bounce) ...
-    final position = tester.state<ScrollableState>(find.descendant(of: list, matching: find.byType(Scrollable))).position;
-    expect(position.pixels, lessThan(0));
+    // Still holding, pulled past the end: the list gives (a bounce; its top holds still) ...
+    expect(position.pixels, greaterThan(position.maxScrollExtent));
     // ... and every pane of glass still blurs what is behind it: no image filter layer (the
     // stretch's) sits between a backdrop filter and the mosaic.
     final backdrops = tester.layers.whereType<BackdropFilterLayer>().toList();
@@ -236,7 +238,7 @@ void main() {
     }
     await gesture.up();
     await tester.pumpAndSettle();
-    expect(position.pixels, 0);
+    expect(position.pixels, position.maxScrollExtent);
   });
 
   testWidgets('Claude\'s replies are set in the glass type, readable on the panel', (tester) async {

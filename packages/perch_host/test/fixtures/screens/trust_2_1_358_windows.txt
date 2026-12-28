@@ -1,0 +1,8 @@
+────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
+ Trust this folder?
+ D:\projects\perchtest
+ Files here can run code without asking. Learn more
+ ❯ No, exit
+   Yes, I trust this folder
+ enter to confirm · esc to cancel
+

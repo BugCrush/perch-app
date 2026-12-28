@@ -1,0 +1,13 @@
+────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
+  Ask  Colour ✔   Fruit ✔   Submit
+  Pick fruits?
+    1. [✔] Apple
+           Apple
+    2. [ ] Pear
+           Pear
+    3. [✔] Plum
+           Plum
+    4. [✔] Mango
+  ❯    Next
+  ↑/↓ to navigate · enter to confirm · esc to cancel
+

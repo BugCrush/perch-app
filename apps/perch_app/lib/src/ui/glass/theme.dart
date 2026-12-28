@@ -100,7 +100,8 @@ class _GlassThemedState extends State<GlassThemed> {
 /// Scrolling on Memory Glass: no Android stretch. The stretch draws the scrolled content
 /// through an image filter while the list is pulled past its end, and glass inside that
 /// filter can only blur the (empty) filter layer, not the mosaic behind it: the glass turned
-/// clear. Pulling past the end bounces instead, which keeps the glass frosted.
+/// clear. Pulling past the end bounces instead, which keeps the glass frosted; the top stays
+/// put ([GlassScrollPhysics]).
 class GlassScrollBehavior extends ScrollBehavior {
   const GlassScrollBehavior();
 
@@ -109,5 +110,23 @@ class GlassScrollBehavior extends ScrollBehavior {
 
   @override
   ScrollPhysics getScrollPhysics(BuildContext context) =>
-      const BouncingScrollPhysics(parent: AlwaysScrollableScrollPhysics());
+      const GlassScrollPhysics(parent: AlwaysScrollableScrollPhysics());
+}
+
+/// Bounces at the end of a page and holds its top still: a pull down moves nothing but the
+/// refresh circle, where a page has one (the owner's choice, 2026-12-29).
+class GlassScrollPhysics extends BouncingScrollPhysics {
+  const GlassScrollPhysics({super.parent});
+
+  @override
+  GlassScrollPhysics applyTo(ScrollPhysics? ancestor) => GlassScrollPhysics(parent: buildParent(ancestor));
+
+  @override
+  double applyBoundaryConditions(ScrollMetrics position, double value) {
+    final top = position.minScrollExtent;
+    if (position.axisDirection == AxisDirection.down && value < position.pixels && value < top) {
+      return value - (position.pixels < top ? position.pixels : top);
+    }
+    return super.applyBoundaryConditions(position, value);
+  }
 }

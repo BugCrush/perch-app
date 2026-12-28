@@ -11,6 +11,7 @@ import 'package:perch_app/src/ui/add_machine_screen.dart';
 import 'package:perch_app/src/ui/app_lock.dart';
 import 'package:perch_app/src/ui/app_menu.dart';
 import 'package:perch_app/src/ui/glass/settings.dart';
+import 'package:perch_app/src/ui/glass/widgets.dart';
 import 'package:perch_app/src/ui/home_screen.dart';
 import 'package:perch_app/src/ui/model_table_screen.dart';
 import 'package:perch_app/src/ui/projects_screen.dart';
@@ -390,6 +391,58 @@ void main() {
     await tester.pump(const Duration(seconds: 1));
     expect(find.byType(RefreshProgressIndicator), findsNothing);
     expect(find.textContaining('Online'), findsOneWidget);
+  });
+
+  testWidgets('pulling down brings only the refresh circle: the page stays where it is', (tester) async {
+    seed([testMachine(label: 'Desk').toJson()]);
+    await pumpScreen(tester);
+    channels.last.send(welcome);
+    channels.last.send(const Sessions(sessions: []));
+    await settle(tester);
+    final add = find.byKey(const ValueKey('add-machine'));
+    final before = tester.getTopLeft(add);
+    final g = await tester.startGesture(tester.getCenter(find.byKey(const ValueKey('home-list'))));
+    for (var i = 0; i < 12; i++) {
+      await g.moveBy(const Offset(0, 40));
+      await tester.pump(const Duration(milliseconds: 16));
+      expect(tester.getTopLeft(add), before);
+    }
+    expect(find.byType(RefreshProgressIndicator), findsOneWidget);
+    await g.up();
+    await tester.pumpAndSettle();
+    expect(tester.getTopLeft(add), before);
+  });
+
+  testWidgets('every page holds its top on a pull down; its end still gives', (tester) async {
+    await tester.pumpWidget(glassApp(GlassScaffold(
+        child: ListView(children: [for (var i = 0; i < 40; i++) SizedBox(height: 80, child: Text('row $i'))]))));
+    final p = tester.state<ScrollableState>(find.byType(Scrollable)).position;
+    final list = find.byType(ListView);
+    var g = await tester.startGesture(tester.getCenter(list));
+    for (var i = 0; i < 8; i++) {
+      await g.moveBy(const Offset(0, 40));
+    }
+    expect(p.pixels, 0);
+    await g.up();
+    await tester.pumpAndSettle();
+    p.jumpTo(300); // a fling to the top stops there
+    await tester.fling(list, const Offset(0, 200), 4000);
+    var lowest = 0.0;
+    for (var i = 0; i < 60; i++) {
+      await tester.pump(const Duration(milliseconds: 16));
+      if (p.pixels < lowest) lowest = p.pixels;
+    }
+    expect(lowest, 0);
+    expect(p.pixels, 0);
+    p.jumpTo(p.maxScrollExtent);
+    g = await tester.startGesture(tester.getCenter(list));
+    for (var i = 0; i < 8; i++) {
+      await g.moveBy(const Offset(0, -40));
+    }
+    expect(p.pixels, greaterThan(p.maxScrollExtent));
+    await g.up();
+    await tester.pumpAndSettle();
+    expect(p.pixels, p.maxScrollExtent);
   });
 
   testWidgets('reconnect_and_remove_from_the_menu', (tester) async {

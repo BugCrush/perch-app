@@ -1,0 +1,13 @@
+────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
+  Ask  Colour ✔   Fruit   Submit
+  Pick fruits?
+  ❯ 1. [ ] Apple
+           Apple
+    2. [ ] Pear
+           Pear
+    3. [ ] Plum
+           Plum
+    4. [ ] Type something else
+       Next
+  ↑/↓ to navigate · ←/→ to switch · space to toggle · esc to cancel
+

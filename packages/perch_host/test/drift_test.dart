@@ -211,20 +211,20 @@ void main() {
     });
 
     test('drift_is_filed_under_the_version_the_session_runs', () async {
-      // The transcript says the session runs 2.1.341; the host still has 2.1.323 as installed.
+      // The transcript says the session runs 2.1.941; the host still has 2.1.323 as installed.
       transcript.writeAsStringSync('${jsonEncode({
         'type': 'user',
-        'version': '2.1.341',
+        'version': '2.1.941',
         'message': {'role': 'user', 'content': 'Do the thing.'}
       })}\n');
       waiting();
       console.currentScreen = unknownDialog;
       await poll();
-      expect(compat.store.drifted, {'2.1.341'});
+      expect(compat.store.drifted, {'2.1.941'});
       expect(compat.current.status, CompatibilityStatus.ok);
-      compat.setVersion('2.1.341'); // read again: the drift is there
+      compat.setVersion('2.1.941'); // read again: the drift is there
       expect(compat.current.status, CompatibilityStatus.drifted);
-      expect(compat.current.evidence, contains('Claude Code: 2.1.341'));
+      expect(compat.current.evidence, contains('Claude Code: 2.1.941'));
     });
 
     test('an_unknown_hook_event_is_not_drift', () async {

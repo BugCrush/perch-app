@@ -222,6 +222,32 @@ void main() {
       expect(screenPrompt(screen('question_multi_second.txt'), 's')!.promptId, isNot(first.promptId));
     });
 
+    test('a_set_on_2_1_358_is_answered_and_submitted', () async {
+      final questions = [
+        q('Pick a colour?', ['Red', 'Blue']),
+        {...q('Pick fruits?', ['Apple', 'Pear', 'Plum']), 'multiSelect': true},
+      ];
+      String at(String n) => screen('question_${n}_2_1_358_windows.txt');
+      expect(laterQuestionStep(at('first'), questions), isFalse);
+      expect(laterQuestionStep(at('second'), questions), isTrue);
+      expect(laterQuestionStep(at('review'), questions), isTrue);
+      append(toolUse('toolu_N', 'AskUserQuestion', {'questions': questions}));
+      terminal(waitingFor: 'input needed');
+      console.currentScreen = at('first');
+      final p = (await card())!;
+      expect(p.promptId, 'toolu_N');
+      final after = [
+        at('second'),
+        at('second').replaceFirst('[ ] Apple', '[✔] Apple'),
+        at('ticked'),
+        at('review'),
+        screen('idle_after_deny.txt'),
+      ];
+      console.onAction = (_) => console.currentScreen = after.removeAt(0);
+      await manager.answerPrompt(sid, 'toolu_N', const QuestionAnswer({'Pick a colour?': 'Blue', 'Pick fruits?': 'Apple, Plum'}));
+      expect(console.presses, ['keys:2', 'keys:1', 'keys:3', 'keys:${ConsoleKeys.right}', 'keys:1']);
+    });
+
     test('waiting_without_tool_use_in_transcript_gets_a_screen_card_answered_step_by_step', () async {
       terminal(waitingFor: 'input needed');
       console.currentScreen = screen('question_multi_first.txt');

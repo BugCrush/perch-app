@@ -240,10 +240,44 @@ bool isIdlePrompt(String screen) {
 }
 
 /// The last step of a question set: "Review your answers … Ready to submit your answers?".
-/// Claude Code 2.1.327 dropped the "Ready to submit…" line and keeps only the heading.
-bool isReviewScreen(String screen) =>
-    (dialogShows(screen, 'Ready to submit your answers?') || dialogBody(screen).contains('Review your answers')) &&
-    parseDialogOptions(screen).any((o) => o.label.toLowerCase().startsWith('submit'));
+/// Claude Code 2.1.327 dropped the "Ready to submit…" line and keeps only the heading;
+/// 2.1.358 has no heading either: the answers, then exactly "Submit answers" and "Cancel" (a
+/// question of Claude's always has a "Type something" row too) under its tab row, or cut at
+/// the top.
+bool isReviewScreen(String screen) {
+  final options = parseDialogOptions(screen);
+  if (options.length == 2 &&
+      options[0].label == 'Submit answers' &&
+      options[1].label == 'Cancel' &&
+      _lines(screen).any((l) => _askRow.hasMatch(l) || _moreLinesAbove.hasMatch(l))) {
+    return true;
+  }
+  return (dialogShows(screen, 'Ready to submit your answers?') || dialogBody(screen).contains('Review your answers')) &&
+      options.any((o) => o.label.toLowerCase().startsWith('submit'));
+}
+
+/// The top row of a question since Claude Code 2.1.358: `Ask  Colour ✔   Fruit   Submit` for
+/// a set (a tick: answered), `Ask · Size` for a single one.
+final _askRow = RegExp(r'^\s*Ask(\s{2,}\S.*\sSubmit| · \S.*)\s*$');
+
+/// Whether the dialog whose options start at [firstLine] opens with that row.
+bool _hasAskRow(List<String> lines, int firstLine) {
+  for (var i = firstLine - 1; i >= 0 && !_isRule(lines[i]); i--) {
+    if (_askRow.hasMatch(lines[i])) return true;
+  }
+  return false;
+}
+
+/// Whether the tab row of a question set on [screen] has an answered question (`☒`; since
+/// 2.1.358 a tick after its name); null when no tab row is in sight.
+bool? answeredTab(String screen) {
+  for (final line in _lines(screen)) {
+    final t = line.trim();
+    if (t.startsWith('←') && t.contains('Submit')) return t.contains('☒');
+    if (_askRow.hasMatch(line) && t.endsWith('Submit')) return RegExp(r'[✔√]').hasMatch(t);
+  }
+  return null;
+}
 
 /// In a multi-select question the unnumbered row under the options ("Submit", or "Next"
 /// inside a question set): its text when the cursor is on it, else null.
@@ -278,6 +312,11 @@ DialogKind detectDialog(String screen) {
   }
   if (labels.any((l) => l.startsWith('type something') || l.startsWith('chat about this')) ||
       isReviewScreen(screen) ||
+      // 2.1.358: with the owner's own answer typed into it the "Type something else" row
+      // carries that text, and nothing else on the screen says "question" but the top row
+      // and the boxes.
+      _hasAskRow(lines, d.firstLine) ||
+      d.options.any((o) => o.checked != null) ||
       (footer >= 0 && lines[footer].contains('Enter to select') && lines[footer].contains('navigate'))) {
     return DialogKind.question;
   }
@@ -435,7 +474,7 @@ List<String> dialogBody(String screen) {
   }
   return [
     for (final l in lines.sublist(from, d.firstLine))
-      if (l.trim().isNotEmpty && !_isRule(l) && !RegExp(r'^\s*←.*→\s*$').hasMatch(l) && !RegExp(r'^\s*\[[ ✔√×]\]\s').hasMatch(l))
+      if (l.trim().isNotEmpty && !_isRule(l) && !_askRow.hasMatch(l) && !RegExp(r'^\s*←.*→\s*$').hasMatch(l) && !RegExp(r'^\s*\[[ ✔√×]\]\s').hasMatch(l))
         l.trim()
   ];
 }

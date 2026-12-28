@@ -128,6 +128,36 @@ void main() {
     expect(detectDialog(s), DialogKind.trust);
   });
 
+  test('real_2_1_358_trust_dialog_is_a_trust_card', () {
+    final s = screen('trust_2_1_358_windows.txt');
+    final o = parseDialogOptions(s);
+    expect(o.map((x) => x.label), ['No, exit', 'Yes, I trust this folder']);
+    expect(o.map((x) => x.selected), [true, false]);
+    expect(detectDialog(s), DialogKind.trust);
+    expect(screenDrift(s), isNull);
+  });
+
+  test('real_2_1_358_question_screens', () {
+    // REAL, 2.1.358 Windows: the tab row reads "Ask  Colour ✔   Fruit   Submit", a single
+    // question has "Ask · Size", and the review has no heading at all.
+    const names = ['first', 'second', 'ticked', 'next_row', 'review', 'single'];
+    for (final n in names) {
+      final s = screen('question_${n}_2_1_358_windows.txt');
+      expect(detectDialog(s), DialogKind.question, reason: n);
+      expect(screenDrift(s), isNull, reason: n);
+      expect(isReviewScreen(s), n == 'review', reason: n);
+    }
+    expect(dialogBody(screen('question_first_2_1_358_windows.txt')), ['Pick a colour?']);
+    expect(dialogBody(screen('question_single_2_1_358_windows.txt')), ['Pick a size?']);
+    expect(dialogBody(screen('question_review_2_1_358_windows.txt')), ['Colour:  Blue', 'Fruit:   Apple, Plum']);
+    expect(parseDialogOptions(screen('question_ticked_2_1_358_windows.txt')).map((o) => o.checked), [true, false, true, false]);
+    expect(selectedActionRow(screen('question_next_row_2_1_358_windows.txt')), 'Next');
+    // The owner's own answer typed at the terminal is no sign that Claude Code changed.
+    final typed = screen('question_single_2_1_358_windows.txt').replaceFirst('Type something else', 'Medium');
+    expect(detectDialog(typed), DialogKind.question);
+    expect(screenDrift(typed), isNull);
+  });
+
   test('real_2_1_331_trust_dialog_with_the_hooks_warning_is_still_a_trust_card', () {
     final s = screen('trust_hooks_warning_2_1_331.txt');
     expect(s, contains('This folder configures hooks'));

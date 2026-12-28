@@ -621,7 +621,7 @@ void main() {
     test('a drift is notified once per version, only while the owner is away, without screen content', () async {
       state.setPushKinds('phone', [PushKinds.drift]);
       final store = VersionStore.load(tmp.path);
-      final compat = CompatibilityTracker(store: store)..setVersion('2.1.340');
+      final compat = CompatibilityTracker(store: store)..setVersion('2.1.940');
       notifier.watchCompatibility(compat);
       compat.drift(reason: 'Claude Code shows a dialog Perch cannot recognise.', session: 'Fix login (x)', expected: 'a question',
           screen: 'Secret screen line');
@@ -634,7 +634,7 @@ void main() {
       final n = sent.single.note;
       expect(n.kind, PushKinds.drift);
       expect(n.sessionId, driftPushId);
-      expect(n.body, 'Claude Code 2.1.340 changed: Perch may not read it correctly');
+      expect(n.body, 'Claude Code 2.1.940 changed: Perch may not read it correctly');
       expect(sent.single.raw, isNot(contains('Secret')));
 
       compat.setSelfTestEnabled(false);
@@ -643,7 +643,7 @@ void main() {
       // A restarted host shows the stored drift again but does not buzz again.
       final again = CompatibilityTracker(store: VersionStore.load(tmp.path));
       notifier.watchCompatibility(again);
-      again.setVersion('2.1.340');
+      again.setVersion('2.1.940');
       await settled();
       expect(sent, hasLength(1));
       await compat.close();
@@ -672,7 +672,7 @@ void main() {
           },
         )..start();
         state.setPushKinds('phone', [PushKinds.drift]);
-        compat = CompatibilityTracker(store: VersionStore.load(tmp.path))..setVersion('2.1.340');
+        compat = CompatibilityTracker(store: VersionStore.load(tmp.path))..setVersion('2.1.940');
         notifier.watchCompatibility(compat);
       });
       tearDown(() => compat.close());
@@ -688,7 +688,7 @@ void main() {
         await Future<void>.delayed(settle * 8);
         await notifier.idle;
         expect(sent.single.note.kind, PushKinds.drift);
-        expect(compat.store.driftNotified, {'2.1.340'});
+        expect(compat.store.driftNotified, {'2.1.940'});
       });
 
       test('at most a few checks while the owner stays at the machine', () async {
@@ -721,7 +721,7 @@ void main() {
         await Future<void>.delayed(settle * 8);
         await notifier.idle;
         expect(sent, hasLength(2));
-        expect(compat.store.driftNotified, {'2.1.340'});
+        expect(compat.store.driftNotified, {'2.1.940'});
       });
 
       test('only to apps that show it, and withdrawn when the drift clears', () async {
@@ -736,7 +736,7 @@ void main() {
           ['phone']
         ]);
         compat.selfTestStarted();
-        compat.selfTestFinished(version: '2.1.340', passed: true);
+        compat.selfTestFinished(version: '2.1.940', passed: true);
         await settled();
         expect([for (final s in sent) s.note.kind], [PushKinds.drift, PushKinds.withdraw]);
         expect(sent.last.note.sessionId, driftPushId);
@@ -760,9 +760,9 @@ void main() {
           poster: atDesk.poster,
         )..start();
         notifier = again;
-        final passed = CompatibilityTracker(store: VersionStore.load(tmp.path))..setVersion('2.1.340');
+        final passed = CompatibilityTracker(store: VersionStore.load(tmp.path))..setVersion('2.1.940');
         addTearDown(passed.close);
-        passed.selfTestFinished(version: '2.1.340', passed: true);
+        passed.selfTestFinished(version: '2.1.940', passed: true);
         again.watchCompatibility(passed);
         await Future<void>.delayed(settle * 6);
         await again.idle;

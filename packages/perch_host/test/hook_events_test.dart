@@ -363,8 +363,8 @@ void main() {
       })}\n');
 
   test('answered_cards_and_a_clean_transcript_are_evidence_for_an_unchecked_version', () async {
-    manager.compatibility.setVersion('2.1.340');
-    writtenBy('2.1.340');
+    manager.compatibility.setVersion('2.1.940');
+    writtenBy('2.1.940');
     listing();
     await manager.list();
     manager.history(sid); // reads the transcript: no unreadable lines
@@ -386,28 +386,28 @@ void main() {
   });
 
   test('a_session_still_on_the_previous_binary_is_evidence_for_its_own_version_only', () async {
-    manager.compatibility.setVersion('2.1.340');
-    writtenBy('2.1.339'); // started before Claude Code updated itself
+    manager.compatibility.setVersion('2.1.940');
+    writtenBy('2.1.939'); // started before Claude Code updated itself
     listing();
     await manager.list();
     manager.history(sid);
     expect(manager.compatibility.current.seenWorking, isEmpty);
-    expect(manager.compatibility.store.working('2.1.339'), {'transcript'});
+    expect(manager.compatibility.store.working('2.1.939'), {'transcript'});
   });
 
   test('a_session_of_unknown_version_running_before_the_version_was_read_is_no_evidence', () async {
-    manager.compatibility.setVersion('2.1.340'); // the listed session started days before
+    manager.compatibility.setVersion('2.1.940'); // the listed session started days before
     listing();
     await manager.list();
     manager.history(sid);
     expect(manager.compatibility.current.seenWorking, isEmpty);
-    expect(manager.compatibility.store.working('2.1.340'), isEmpty);
+    expect(manager.compatibility.store.working('2.1.940'), isEmpty);
   });
 
   test('a_drift_in_a_session_of_unknown_version_is_not_filed_under_the_installed_one', () async {
     // Before: the session's unknown version fell back to the installed one, and the drift
     // (maybe from the binary before an update) was stored and pushed under it.
-    manager.compatibility.setVersion('2.1.340'); // the listed session started days before
+    manager.compatibility.setVersion('2.1.940'); // the listed session started days before
     for (var i = 0; i < 3; i++) {
       append(jsonEncode({'type': 'user'}));
     }
@@ -417,36 +417,36 @@ void main() {
     await settle();
     expect(manager.compatibility.store.drifted, isEmpty);
     expect(manager.compatibility.store.driftDetails, isEmpty);
-    expect(manager.compatibility.driftedOn('2.1.340'), isFalse);
+    expect(manager.compatibility.driftedOn('2.1.940'), isFalse);
     // Shown at the machine in this run, saying the version is not known.
     expect(manager.compatibility.current.status, CompatibilityStatus.drifted);
     expect(manager.compatibility.current.evidence, contains('Claude Code: unknown'));
     // The same lines from a session whose transcript names its version: filed under it.
-    writtenBy('2.1.340');
+    writtenBy('2.1.940');
     for (var i = 0; i < 3; i++) {
       append(jsonEncode({'type': 'user'}));
     }
     final again = SessionManager(
         launcher: fakeLauncher(), external: external, typer: console, claudeConfigDir: '${tmp.path}${sep}config');
     addTearDown(again.dispose);
-    again.compatibility.setVersion('2.1.340');
+    again.compatibility.setVersion('2.1.940');
     await again.list();
     again.history(sid);
     await settle();
-    expect(again.compatibility.store.drifted, {'2.1.340'});
+    expect(again.compatibility.store.drifted, {'2.1.940'});
   });
 
   test('a_new_session_makes_the_host_read_the_claude_code_version_again', () async {
     var reads = 0;
     final timer = manager.compatibility.watchVersion(() async {
       reads++;
-      return '2.1.340';
+      return '2.1.940';
     }, every: const Duration(hours: 1));
     addTearDown(timer.cancel);
     await settle();
     expect(reads, 1);
     // A session reporting a newer version than the one read: read again at once.
-    writtenBy('2.1.341');
+    writtenBy('2.1.941');
     listing();
     await manager.list();
     manager.history(sid);

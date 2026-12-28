@@ -338,7 +338,7 @@ void main() {
     external = FakeExternalSessions();
     launches = [];
     now = DateTime(2026, 11, 14, 10);
-    tracker = CompatibilityTracker(store: VersionStore.load(stateDir), clock: () => now)..setVersion('2.1.340');
+    tracker = CompatibilityTracker(store: VersionStore.load(stateDir), clock: () => now)..setVersion('2.1.940');
     onLaunch = (l) => external.entries
         .add(external.entry(pid: pid, sessionId: claudeId, cwd: l.cwd, name: selfTestSessionName));
   });
@@ -431,24 +431,24 @@ void main() {
       // The version is checked now, and stays so.
       expect(tracker.current.status, CompatibilityStatus.ok);
       expect(tracker.current.selfTest!.state, SelfTestState.passed);
-      expect(VersionStore.load(stateDir).verified, contains('2.1.340'));
+      expect(VersionStore.load(stateDir).verified, contains('2.1.940'));
     });
 
     test('records_its_result_under_the_version_read_when_it_starts', () async {
       // The stored version is stale: Claude Code updated itself since the last read.
-      var installed = '2.1.340';
+      var installed = '2.1.940';
       final watch = tracker.watchVersion(() async => installed, every: const Duration(hours: 1));
       await Future<void>.delayed(const Duration(milliseconds: 10));
-      installed = '2.1.341';
+      installed = '2.1.941';
       final c = fake(phase: 'trust');
       final t = ticking();
       final r = await tester(c).run();
       t.cancel();
       watch.cancel();
       expect(r.passed, isTrue);
-      expect(tracker.store.selfTests.keys, ['2.1.341']);
-      expect(tracker.store.verified, contains('2.1.341'));
-      expect(tracker.store.verified, isNot(contains('2.1.340')));
+      expect(tracker.store.selfTests.keys, ['2.1.941']);
+      expect(tracker.store.verified, contains('2.1.941'));
+      expect(tracker.store.verified, isNot(contains('2.1.940')));
     });
 
     test('removes_the_plan_file_claude_code_wrote_for_it_and_no_other', () async {
@@ -610,7 +610,7 @@ void main() {
       expect(launches, hasLength(1));
       expect(await st.maybeRun(), isNull); // checked now, and tried
       // A new version within the hour waits.
-      tracker.setVersion('2.1.341');
+      tracker.setVersion('2.1.941');
       await tracker.releaseNotesDone;
       fake();
       final st2 = tester(claude!);
@@ -629,7 +629,7 @@ void main() {
     test('a_version_tried_before_a_restart_is_not_tried_again', () async {
       tracker.store
         ..selfTestNewVersions = true
-        ..selfTestAutoTried.add('2.1.340')
+        ..selfTestAutoTried.add('2.1.940')
         ..save();
       final st = tester(fake());
       expect(await st.maybeRun(), isNull);
