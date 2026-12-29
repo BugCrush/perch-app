@@ -358,6 +358,8 @@ No. Everything between the phone and the computer is end-to-end encrypted with k
 <details>
 <summary><b>How is Perch different from Claude Code's Remote Control?</b></summary>
 
+<a id="vs-remote-control"></a>
+
 In short: Remote Control puts a session you chose onto your Claude account; Perch puts your whole machine on your phone.
 
 | | Perch | Claude Code Remote Control |
