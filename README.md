@@ -355,7 +355,7 @@ No. Everything between the phone and the computer is end-to-end encrypted with k
 
 </details>
 
-<a id="vs-remote-control"></a>
+<a id="vs-rc"></a>
 
 <details>
 <summary><b>How is Perch different from Claude Code's Remote Control?</b></summary>
